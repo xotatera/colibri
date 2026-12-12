@@ -5672,6 +5672,8 @@ static int cc_moe_x(CcBuf *tab, CcBuf *x, CcBuf *xq, CcBuf *ids, CcBuf *w, CcBuf
         (p->act == 1 && !(p->act_a > 0.f && p->act_b > 0.f)) ||
         (p->esc_off && (p->esc_off % 8 || p->E < 1 || (size_t)p->esc_off + (size_t)(p->t_off + p->E) * 8 > tab->bytes))) return 0;
     if (LS > CC_MOE_FRAME_ROWS && p->E < 1) return 0;
+    /* planar blocks need the f16 GEMMs on either path (none under HIP): refused here, not a lost device */
+    if (p->planar && !coli_cuda_planar_rows(c->device, p->D, p->I)) return 0;
     const bool tiled_experts = cc_uses_feature(c, Q36_EXPERT_MATMUL) && p->fmt == 4 && p->gs == 64 && !p->act && !p->esc_off;
     const size_t hid_floats = hid->bytes / sizeof(float);
     if (tiled_experts) {

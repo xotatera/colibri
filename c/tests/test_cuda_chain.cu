@@ -1684,7 +1684,16 @@ int main(void) {
                     int refused = T->begin() && !T->moe(pb, x2b, i2b, w2b, h2b, y3b, hy2b, &bad) && !T->moe(pb, x2b, i2b, w2b, h2b, y3b, hy2b, &past) && T->submit(1);
                     ck(refused, "a parts 1 over another layout, and rows past the layout's, refused");
                 }
-                if (fmt == 4) {   /* experts 1 and 5 in planar blocks in host memory (the tier's RAM cache), read over the bus */
+                if (fmt == 4 && !coli_cuda_planar_rows(0, D, I)) {   /* no f16 GEMMs (HIP): a planar table refused, the device kept */
+                    CcMoe m3 = m2; m3.planar = 1;
+                    int refused = T->begin() && !T->moe(pb, x2b, i2b, w2b, h2b, y2b, NULL, &m3) && T->submit(1);
+                    const float one = 1.f;
+                    CcBuf *pr = T->buf(sizeof one, CC_DEV);
+                    int kept = pr && T->begin() && T->write(pr, 0, &one, sizeof one) && T->submit(1);
+                    T->free(pr);
+                    ck(refused && kept, "a planar table refused where the device has no f16 GEMMs, the next frame runs");
+                    printf("  (no f16 GEMMs on this device: the planar host-memory and staged cases skipped)\n");
+                } else if (fmt == 4) {   /* experts 1 and 5 in planar blocks in host memory (the tier's RAM cache), read over the bus */
                     std::vector<CcExpert> tp = tab;
                     std::vector<void *> hosts;
                     uint8_t *hwv[2][3] = {}; float *hsv[2][3] = {};
