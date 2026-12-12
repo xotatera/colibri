@@ -2,7 +2,7 @@
  * ergo.c in a COLI_CUDA build before forward, which hands it a step of up to ERGO_CUDA_CHAIN_ROWS rows
  * (16: a decode token, a speculative verify) first.
  *
- * With the dense matrices on the card one coli_cuda_matmul at a time (dense_to_gpu), a decode token made
+ * With the dense matrices on the card one coli_cuda_matmul at a time (dense_place), a decode token made
  * five host round trips a layer (q/k/v, o, the router, the shared expert's two), with the norms, the
  * residual gates and the next layer's router guess on the CPU between them: about 97 of a token's 621 ms
  * on an RTX PRO 4000 beside 524 for the routed experts (ERGO_PROF). Here the residual stream stays on the
@@ -48,7 +48,7 @@ static ErgoCc g_ecc;
 static inline size_t ecc_w(int li, int k) { return ((size_t)li * EC_NW + (size_t)k) * (size_t)g_ecc.H; }
 
 /* The chain, when every dense matrix and router is on the card and the backend has the ops; 0: the
- * per-matrix path stays. After dense_to_gpu, before the expert tier sizes itself from what is free. */
+ * per-matrix path stays. After dense_gpu_finish, before the expert tier sizes itself from what is free. */
 static int ecc_init(Model *m) {
     ErgoCc *E = &g_ecc;
     Cfg *c = &m->c;

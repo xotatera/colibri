@@ -2,7 +2,7 @@
  * frames on a Vulkan device, included once by ergo.c in a COLI_VULKAN build before forward, which hands
  * it a step of up to ERGO_VK_CHAIN_ROWS rows (16: a decode token, a speculative verify) first.
  *
- * With the dense matrices on the device one coli_vk_matmul at a time (dense_to_gpu), a decode token
+ * With the dense matrices on the device one coli_vk_matmul at a time (dense_place), a decode token
  * made five host round trips a layer, about 95 of a token's 744 ms on an RTX PRO 4000 through Vulkan
  * (ERGO_PROF). Here, as on CUDA, the residual stream stays on the device from layer to layer and the
  * host takes part twice a layer:
@@ -47,7 +47,7 @@ static ErgoVc g_evc;
 static inline size_t evc_w(int li, int k) { return ((size_t)li * EV_NW + (size_t)k) * (size_t)g_evc.H; }
 
 /* The chain, when every dense matrix and router is on the device; 0: the per-matrix path stays. After
- * dense_to_gpu, before the expert tier sizes itself from what is free. */
+ * dense_gpu_finish, before the expert tier sizes itself from what is free. */
 static int evc_init(Model *m) {
     ErgoVc *E = &g_evc;
     Cfg *c = &m->c;
