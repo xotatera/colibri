@@ -992,7 +992,7 @@ static void residual_gate(shards *S, const char *name, int H, int folded, float 
  * (dense_place), so RAM never holds the whole dense part: each decision sees the card's free memory
  * after the matrices before it, as one pass over them all would. dense_gpu_start opens the card
  * before the first read; dense_gpu_finish places the routers and says what went where. */
-typedef struct { size_t reserve, on, all, freed; int keep_host, q8, placed, n; double secs; } DensePlace;
+typedef struct { size_t reserve, cap, on, all, freed; int keep_host, q8, placed, n; double secs; } DensePlace;
 static DensePlace g_dp;
 static void dense_gpu_start(void) {
 #ifdef ERGO_GPU
@@ -1012,6 +1012,10 @@ static void dense_gpu_start(void) {
     (void)ce; (void)ve;
     g_dp = (DensePlace){0};
     g_dp.reserve = (size_t)env_int("ERGO_GPU_RESERVE_MB", 1024) << 20;
+    /* ERGO_GPU_DENSE_GB: the dense part on the card at most this much, the rest of the card the expert
+     * tier's (a card smaller than the dense part otherwise gives the tier nothing) */
+    const char *dg = getenv("ERGO_GPU_DENSE_GB");
+    g_dp.cap = dg && *dg && atof(dg) > 0 ? (size_t)(atof(dg) * 1e9) : 0;
     g_dp.keep_host = env_int("ERGO_GPU_HOST", 0);
 #ifdef COLI_CUDA
     g_dp.q8 = env_int("ERGO_CUDA_Q8", 1);   /* int8 rows as Q8_0 blocks on CUDA (0: the int8 kernel) */
@@ -1028,7 +1032,7 @@ static void dense_place(DW *d) {
                        : d->fmt == DW_BF16 ? (size_t)d->O * d->I * 2
                        : d->fmt == DW_F32 ? (size_t)d->O * d->I * 4 : (size_t)gq_row_bytes(d->gqt, d->I) * d->O;
     g_dp.n++; g_dp.all += bytes;
-    if (fmt < 0 || !d->w) { g_dp.secs += now_s() - t0; return; }
+    if (fmt < 0 || !d->w || (g_dp.cap && g_dp.on + bytes > g_dp.cap)) { g_dp.secs += now_s() - t0; return; }
 #ifdef COLI_CUDA
     if (g_gpu == 1 && d->fmt == DW_I8 && g_dp.q8) {   /* Q8_0 blocks: the prompt's rows through a tiled GEMM */
         size_t qb = 0;
