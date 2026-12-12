@@ -211,6 +211,34 @@ A prompt of 801 tokens is read in 72.7 s. A reply that copies a 29-line Python f
 name changed (a 655-token prompt, 160 tokens): 1.28 tok/s without drafts, 1.47 with them (+15%),
 91 of 93 draft tokens taken, the same text.
 
+### A 16 GB AMD card and little RAM
+
+antirez's GGUF on an RX 9070 XT (gfx1201, 16 GB, a desktop on the same card) through HIP (`make
+HIP=1 HIP_ARCH=gfx1201`, ROCm 10.2), 45 GB of RAM, one PCIe 5.0 NVMe, the story above, greedy, 32
+tokens. The GGUF must be stored uncompressed: on a btrfs mount with `compress-force`, 93% of its
+extents were zstd, `O_DIRECT` reads of them fell back to the page cache, and random 20 MB reads ran
+at 9.2 GB/s against 13.5 GB/s once `btrfs filesystem defragment --nocomp` rewrote them.
+
+`ERGO_CAP=8 ERGO_GPU_RESERVE_MB=4096` (the card shared with the desktop): 164 of 257 dense matrices
+on the card (12.5 of 20.8 GB), the chains off (they need every dense matrix on the card), the expert
+tier off (no room past the dense part), a peak of 19.6 GB of RAM, loaded in 26 s, the prompt in 21 s, decode 1.17 tok/s (median of 25 runs,
+standard deviation 0.095 on a shared host). A token's 984 ms: the routed experts 714, the shared
+expert 108, qkv 44, o 34, the head 33. The expert reads ran at 12.7 GB/s, the drive's rate.
+
+Against that, one change at a time (eight runs a change, the same text in every one): the expert
+hits a run are exact from run to run, its speed is not (the read-ahead's variable, which changes
+nothing at 8 slots, spread from 1.02 to 1.20 tok/s). `ERGO_EVICT=heat` took 9,033 hits against
+8,919; `ERGO_CAP=10` 10,326 (+1.9 GB of RAM, 9.7% fewer expert reads); `ERGO_READ_THREADS=16`,
+`ERGO_GPU_RESERVE_MB=3072` and the Vulkan backend (`COLI_VULKAN=1` from the same build,
+its expert tier held to `ERGO_GPU_EXPERT_GB=0.5`) moved no count
+and no speed past that spread.
+
+`ERGO_GPU_DENSE_GB=10.5` (with `ERGO_EVICT=heat` on both sides, eight runs, the same text) gives the
+card's freed room to the expert tier: 49 experts there, 190 hits on them a run, 0.9% fewer expert
+reads, the routed experts 611 -> 590 ms a token, but qkv, o and the shared expert 181 -> 208 ms back
+on the CPU, a token 871 -> 883 ms, and 1.7 GB more RAM. On this card the dense part first is the
+better use of the room.
+
 ## Variables
 
 See [ENVIRONMENT.md](ENVIRONMENT.md#ergo-engine-ergo).
