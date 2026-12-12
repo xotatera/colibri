@@ -37,6 +37,7 @@ static int unsetenv(const char *name) { return _putenv_s(name, ""); }
 #endif
 
 static int fails;
+static int hcmix_untaken;   /* matmul_hcmix calls the backend declined (-1: none under HIP), off the matmul count */
 static void ck(int ok, const char *what) { if (ok) { printf("  ok   %s\n", what); return; } printf("  FAIL %s\n", what); fails++; }
 static float frand(unsigned *s) { *s = *s * 1664525u + 1013904223u; return ((*s >> 8) & 0xFFFF) / 65535.f * 2.f - 1.f; }
 static double maxdiff(const float *a, const float *b, size_t n) { double d = 0; for (size_t i = 0; i < n; i++) { double x = fabs((double)a[i] - b[i]); if (x > d) d = x; } return d; }
@@ -2110,9 +2111,17 @@ int main(void) {
             CcEw mx = {CC_EW_HC_MIX, S * H, H, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
             int ok = T->begin() && T->matmul(tq, xb, 0, mb, 0, S) && T->ew(ya, mb, hb, NULL, NULL, &mx) && T->submit(1);
             int r = ok && T->matmul_hcmix ? T->matmul_hcmix(tq, xb, 0, hb, yb, S, H, C, (float)C) : 0;
+            char what[128];
+            if (r == -1) {   /* not taken (no fused pass in this backend): the two ops stand, the device kept */
+                hcmix_untaken++;
+                snprintf(what, sizeof what, "%d rows: the one-pass up projection and mix declined, the next frame runs", S);
+                ck(ok && T->begin() && T->submit(1), what);
+                T->free(xb); T->free(hb); T->free(mb); T->free(ya); T->free(yb);
+                continue;
+            }
             ok = ok && r == 1 && T->submit(1);
             std::vector<float> a = down(ya, (size_t)S * H), b = down(yb, (size_t)S * H);
-            char what[128]; snprintf(what, sizeof what, "%d rows: the up projection and the mix in one pass, those of the two ops to the bit", S);
+            snprintf(what, sizeof what, "%d rows: the up projection and the mix in one pass, those of the two ops to the bit", S);
             ck(ok && !memcmp(a.data(), b.data(), a.size() * 4), what);
             T->free(xb); T->free(hb); T->free(mb); T->free(ya); T->free(yb);
         }
@@ -2170,7 +2179,7 @@ int main(void) {
     printf("lost\n");
     {
         CcStats st; T->stats(&st);
-        ck(st.frames > 10 && st.ops > 30 && st.matmuls == 50, "the counters saw the frames, ops and matmuls");
+        ck(st.frames > 10 && st.ops > 30 && st.matmuls == (unsigned long long)(50 - hcmix_untaken), "the counters saw the frames, ops and matmuls");
         setenv("COLI_GPU_FAIL_AFTER", "0", 1);
         std::vector<float> w = rnd(64, 81), ones(8, 1.f);
         ColiCudaTensor *t = NULL;
