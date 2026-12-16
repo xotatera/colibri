@@ -29,8 +29,10 @@
 layout(local_size_x = QSA_WG) in;
 
 layout(std430, binding = 0) readonly buffer AB { float src[]; };   // mode 0: index keys [cap][ID]; mode 1: index queries
+layout(std430, binding = 0) readonly buffer AB4 { vec4 src4[]; };
 layout(std430, binding = 1) readonly buffer WB { float w[]; };     // mode 0: k norm weight; mode 1: (unused)
 layout(std430, binding = 2) buffer PB { float pk[]; };             // block keys [nbmax][ID]
+layout(std430, binding = 2) buffer PB4 { vec4 pk4[]; };
 layout(std430, binding = 3) readonly buffer CB { float cs[]; };    // mode 0: cos/sin rows
 layout(std430, binding = 4) buffer SB { float sc[]; };             // modes 1, 2: scores [S][nbmax]
 layout(std430, binding = 5) buffer LB { int sel[]; };              // mode 2: [S][sel_row]
@@ -57,6 +59,8 @@ shared float red[WG];
 shared uint hist[BINS];
 shared uint sums[WG];
 shared uint picked_digit, picked_to_take;
+const int QH = 16, QF = 1024;        // mode 1 with the row's queries staged: at most QH heads, QF floats in all
+shared vec4 qs[QF / 4];
 
 // The inclusive prefix sum of v over the threads, in thread order. Every thread of the
 // workgroup calls it in uniform control flow. It uses sums as scratch.
@@ -191,9 +195,32 @@ void main() {
         return;
     }
     int b = int(gl_WorkGroupID.y) * WG + tid;
-    if (b >= row.blocks) return;
     int qb = p.q_off + s * p.q_row;
     float score = 0.0;
+    /* the queries in shared memory and each of the block's floats read once for all of the heads, four a load;
+     * each head's products added in the order of the loop below, so to its bits */
+    if (p.IQ <= QH && p.IQ * p.ID <= QF && p.ID % 4 == 0 && qb % 4 == 0 && p.pk_off % 4 == 0) {
+        int n4 = p.ID / 4;
+        for (int i = tid; i < p.IQ * n4; i += WG) qs[i] = src4[qb / 4 + i];
+        barrier();
+        if (b >= row.blocks) return;
+        float a[QH];
+        for (int h = 0; h < p.IQ; h++) a[h] = 0.0;
+        int kb = (p.pk_off + b * p.ID) / 4;
+        for (int d = 0; d < n4; d++) {
+            vec4 k = pk4[kb + d];
+            for (int h = 0; h < p.IQ; h++) {
+                vec4 q = qs[h * n4 + d];
+                float t = a[h];
+                t += q.x * k.x; t += q.y * k.y; t += q.z * k.z; t += q.w * k.w;
+                a[h] = t;
+            }
+        }
+        for (int h = 0; h < p.IQ; h++) if (a[h] > 0.0) score += a[h];
+        sc[row.scores_at + b] = score / sqrt(float(p.ID));
+        return;
+    }
+    if (b >= row.blocks) return;
     for (int h = 0; h < p.IQ; h++) {
         float a = 0.0;
         for (int d = 0; d < p.ID; d++) a += src[qb + h * p.ID + d] * pk[p.pk_off + b * p.ID + d];
