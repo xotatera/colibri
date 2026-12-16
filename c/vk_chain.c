@@ -146,6 +146,7 @@ typedef struct {
     VkShaderModule mod_grpqc[2]; VkPipeline grpqc[2]; uint8_t grpqc_tried[2];   /* and on the matrix units: qmatmul_grp_qc.comp */
     int rows_tried;
     int discrete;                     /* a discrete card: vkc_prewarm's default */
+    int amd;                          /* vendor 0x1002: bd_lpr's lanes */
     int gv2_all;                      /* chain_gemv2 for every int8 decode matrix it takes (COLI_VK_CHAIN_GEMV2=1, or not NVIDIA) */
     VkPipeline pipe[P_NPIPE];
     VkPipeline gemm[VKC_GEMM_MAX]; int gemm_bm[VKC_GEMM_MAX], gemm_bn[VKC_GEMM_MAX], ngemm;
@@ -615,6 +616,7 @@ int vkc_init(void) {
         /* chain_gemv2 takes every int8 decode matrix but on NVIDIA, where chain_gemv.comp
          * was faster for all but a few long rows (matmul_in) */
         const char *g2 = getenv("COLI_VK_CHAIN_GEMV2");
+        KC.amd = pp.vendorID == 0x1002;
         KC.gv2_all = (g2 && *g2 == '1') || pp.vendorID != 0x10DE;
     }
     KC.align = KC.core.ssbo_align > 16 ? KC.core.ssbo_align : 16;
@@ -1822,6 +1824,20 @@ static VkPipeline bdg_pipe(int t, int rowWords) {
     }
     return KC.bdg[t];
 }
+/* lanes per row of chain_gemv_bd.comp: about six 32-weight steps each, at most a subgroup (the shader caps it at its
+ * own). Measured on an RTX PRO 4000 against four and eight: 10240 x 2560 Q4_K 53 -> 46 us for one row, 108 -> 82 us
+ * for three; 2560 x 6144 stays at 32 lanes, 31 us. On an AMD card few long rows take the whole subgroup of 64, and an
+ * lm_head's rows, or a draft list's, 8 lanes (an RX 9070 XT, three rows: 256 x 8192 Q8_0 14.3 -> 12.1 us, 4 x 8192 10.8 -> 8.0,
+ * 248320 x 2048 Q6_K 1129 -> 778; one row over a list of 32000, 346 -> 251). COLI_VK_CHAIN_GEMV_LPR overrides. */
+static int bd_lpr(int I, int O) {
+    const char *e = getenv("COLI_VK_CHAIN_GEMV_LPR");
+    int lpr = 1;
+    if (e && *e) lpr = atoi(e);
+    else if (KC.amd && I >= 8192 && O <= 256) lpr = 64;
+    else if (KC.amd && I >= 1024 && O >= 16384) lpr = 8;
+    else while (lpr < 32 && lpr * 6 < I / 32) lpr *= 2;
+    return lpr < 1 ? 1 : lpr;
+}
 static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S) {
     VkBuffer tab = (VkBuffer)coli_vk_block_table_dev(g_kd);
     if (!KC.bd || !tab) return 0;
@@ -1855,14 +1871,7 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
     else if (ti->fmt < 164 && ti->I % 32 == 0) v = bdv_pipe(ti->fmt - 100, nr, ti->rowWords, ti->I);
     int ok;
     if (v) {
-        /* lanes per row: about six 32-weight steps each, at most a subgroup (the shader
-         * caps it at its own); rows a workgroup 256 / lanes, a grid-stride beyond 65535.
-         * Measured on an RTX PRO 4000 against four and eight: 10240 x 2560 Q4_K 53 -> 46 us
-         * for one row, 108 -> 82 us for three; 2560 x 6144 stays at 32 lanes, 31 us */
-        const char *e = getenv("COLI_VK_CHAIN_GEMV_LPR");
-        int steps = ti->I / 32, lpr = 1;
-        if (e && *e) lpr = atoi(e); else while (lpr < 32 && lpr * 6 < steps) lpr *= 2;
-        if (lpr < 1) lpr = 1;
+        const int lpr = bd_lpr(ti->I, ti->O);   /* rows a workgroup 256 / lanes */
         struct { int fmt, S, I, O, rowWords, gs, lpr, nr, epi; float fc; } pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs, lpr, nr,
                                                                                   g_mm_epi, g_mm_fc};
         g_mm_epi_done = g_mm_epi != 0;
@@ -2013,10 +2022,10 @@ int vkc_matmul_rows(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *ids, VkcBuf *
     VkcBind bd[4] = {{x->buf, xb, 0, 0}, {(VkBuffer)ti.wbuf, 0, 0, 0}, {ids->buf, 0, 0, 0}, {y->buf, yb, 0, 1}};
     x->last_frame = y->last_frame = ids->last_frame = KC.serial;
     KC.kind = PK_GEMV;
-    int lpr = 1; while (lpr < 32 && lpr * 6 < ti.I / 32) lpr *= 2;   /* matmul_bd's */
+    const int lpr = bd_lpr(ti.I, n);
     struct { int fmt, S, I, O, rowWords, gs, lpr, nr, epi; float fc; } pc = {ti.fmt, 1, ti.I, n, ti.rowWords, ti.gs, lpr, 1, 0, 0.f};
     const int rows_wg = 256 / lpr; int wg = (n + rows_wg - 1) / rows_wg; if (wg > 256) wg = 256;
-    if (KC.prof == 2) g_prof_shape = (uint64_t)(ti.fmt & 0xff) << 56 | (uint64_t)1 << 48 | (uint64_t)(n & 0xffffff) << 24 | (uint64_t)(ti.I & 0xffffff);
+    if (KC.prof == 2) g_prof_shape = (uint64_t)(ti.fmt & 0xff) << 56 | (uint64_t)1 << 48 | (uint64_t)(n & 0xfff000) << 24 | (uint64_t)(ti.I & 0xffffff);   /* a list grows by a token at a time: by 4096 */
     const int ok = record(v, bd, 4, &pc, sizeof pc, (uint32_t)wg, 1, 1);
     g_prof_shape = 0;
     KC.st.matmuls += ok;

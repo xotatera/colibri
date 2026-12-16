@@ -2290,16 +2290,10 @@ static int q38c_mtp_rows(Model *m, const float *streams, const int *next, int S,
     if (!emb || !q38c_scratch(ch, m, rows) || (hidden && !q38c_res(&ch->hypd, (size_t)rows * W, VKC_DOWN)) ||
         !q38c_res(&ch->ones, (size_t)rows * C, VKC_DEV)) { free(emb); vkc_device(was); return 0; }
     for (int k = 0; k < rows * C; k++) ones[k] = 1.f;
-    /* the list in memory the device reads: whole after a rebuild, else the ids added since (no frame that reads it is
-     * in flight: each draft's is waited for) */
+    /* the list on the device: whole after a rebuild, else the ids added since, in the draft's own frame */
     const DraftVocab *dv = pick && logit ? m->draft_vocab : NULL;
     const int vn = dv ? dv->list_n : 0;
-    const int voc = vn > 0 && vkc_matmul_rows_ok(q38c_t(&m->lm_head)) && q38c_res(&ch->dv_ids, (size_t)V, VKC_UP);
-    if (voc) {
-        const int from = ch->dv_at == dv && ch->dv_gen == dv->list_gen && vn >= ch->dv_n ? ch->dv_n : 0;
-        memcpy((int *)vkc_ptr(ch->dv_ids) + from, dv->list + from, (size_t)(vn - from) * sizeof(int));
-        ch->dv_at = dv; ch->dv_gen = dv->list_gen; ch->dv_n = vn;
-    }
+    const int voc = vn > 0 && vkc_matmul_rows_ok(q38c_t(&m->lm_head)) && q38c_res(&ch->dv_ids, (size_t)V, VKC_DEV);
     /* the rows from pos_base on are rewritten: the mirror's watermarks behind them */
     if (ch->kv_valid[L] > pos_base) { ch->kv_valid[L] = pos_base; vkc_kv_lower(&ch->ks, ch->attn_ord[L], pos_base); }
     if (ch->pk_valid[L] > pos_base / R) ch->pk_valid[L] = pos_base / R;
@@ -2365,6 +2359,11 @@ static int q38c_mtp_rows(Model *m, const float *streams, const int *next, int S,
             ok = ok && vkc_begin() && q38c_moe_apply(ch, m, n, ch->routed);
         }
         if (ok && last && hidden) ok = vkc_copy(ch->hypd, 0, ch->hyper, (size_t)(n - 1) * W, (size_t)W);
+        if (ok && last && voc) {
+            const int from = ch->dv_at == dv && ch->dv_gen == dv->list_gen && vn >= ch->dv_n ? ch->dv_n : 0;
+            ok = vkc_write(ch->dv_ids, (size_t)from, dv->list + from, (size_t)(vn - from) * sizeof(int));
+            ch->dv_at = dv; ch->dv_gen = dv->list_gen; ch->dv_n = vn;
+        }
         if (ok && last && logit)
             ok = q38c_gr_read(ch, m, &m->mtp_mixer, ch->o_mtp_mix, n, NULL) &&
                  (voc ? vkc_matmul_rows(q38c_t(&m->lm_head), ch->mixed, (size_t)(n - 1) * H, ch->dv_ids, ch->outd, 0, vn)
