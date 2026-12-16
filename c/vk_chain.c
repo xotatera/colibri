@@ -233,6 +233,9 @@ static const char *kc_kind_name(int kind) { return kind == VKC_UP ? "host-writte
 #define VKC_BLOCK ((uint64_t)64 << 20)
 static int pool_grow(VkcPool *P, uint64_t need) {
     uint64_t cap = vka_block_size_for(&P->p, need);
+    /* a device buffer past a quarter of a block gets one its own size: 24 K/V mirrors of 33 MiB took a 64 MiB block
+     * each, 1.5 GiB for 0.8, on a card the expert tier had filled (Qwen4-35B-A3B at 33792 positions: refused) */
+    if (P == &KC.pool[VKC_DEV] && need > cap / 4) cap = (need + 4095) & ~(uint64_t)4095;
     if (P == &KC.pool[VKC_DEV]) {   /* do not ask the driver for more than its budget (#2975) */
         double used = 0, bud = 0;
         if (coli_vk_mem_budget_dev(g_kd, &used, &bud)) {
@@ -1584,7 +1587,17 @@ static int stage_refused(size_t want) {
     }
     return 0;
 }
-static VkcBuf *stage_buf(size_t want) { return stage_refused(want) ? NULL : vkc_buf(want, VKC_UP); }
+/* A frame's staging buffer. A discrete card's host-written memory is its own, through the mapped window: past
+ * VKC_STAGE_VRAM a staging buffer goes to system memory instead, and a refused one of either kind to the other. It is
+ * written once and copied once. A 8192-row prompt chunk's grew to 240 and 452 MiB on a card that the experts and a grown
+ * K/V had filled: refused, the frame failed and the chain stopped for the rest of a 30743-token prompt. */
+#define VKC_STAGE_VRAM ((size_t)32 << 20)
+static VkcBuf *stage_buf(size_t want) {
+    if (stage_refused(want)) return NULL;
+    const int first = want > VKC_STAGE_VRAM && !coli_vk_device_shares_ram() ? VKC_DOWN : VKC_UP;
+    VkcBuf *b = vkc_buf(want, first);
+    return b ? b : vkc_buf(want, first == VKC_UP ? VKC_DOWN : VKC_UP);
+}
 /* A frame's staging refused (#2793: right after the expert tier gave device memory back and the KV mirror grew,
  * a long prompt chunk's doubled staging buffer was refused, the frame could not be built and the device was taken
  * for lost): every frame so far submitted and waited for, their temporaries and staging buffers given back, and a

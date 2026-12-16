@@ -287,6 +287,24 @@ static size_t q38c_late_bytes(Model *m, int ctx, size_t others) {
     if (kv > q) kv = q;
     return kv + step + (m->mtp ? q38c_spec_slot_bytes(c) : 0);   /* two drafts a verify: its second copy (q38c_spec_slots) */
 }
+/* The K and V mirrors at ch->dev_rows positions. Every old one goes first: freed one layer at a time, each left a hole
+ * too small for its bigger successor, on a device that had no other room. */
+static int q38c_mirror_bufs(Q38Chain *ch, Model *m) {
+    Cfg *c = &m->c;
+    const size_t bytes = (size_t)c->kv_heads * c->head_dim * ch->dev_rows * (ch->kvh ? 2 : 4);
+    const int end = ch->lo + ch->nl + (ch->mtp_on ? 1 : 0);
+    for (int i = ch->lo; i < end; i++) {
+        if (!q38c_attn_at(c, i)) continue;
+        vkc_free(ch->kc[i]); vkc_free(ch->vc[i]);
+        ch->kc[i] = ch->vc[i] = NULL;
+        ch->kv_valid[i] = 0;
+    }
+    for (int i = ch->lo; i < end; i++) {
+        if (!q38c_attn_at(c, i)) continue;
+        if (!(ch->kc[i] = vkc_buf(bytes, VKC_DEV)) || !(ch->vc[i] = vkc_buf(bytes, VKC_DEV))) return 0;
+    }
+    return 1;
+}
 /* Plan and allocate the KV mirror before sizing a prompt chunk. */
 static int q38c_mirror_for(Q38Chain *ch, Model *m, int need) {
     Cfg *c = &m->c; int kvo = c->kv_heads * c->head_dim;
@@ -342,14 +360,13 @@ static int q38c_mirror_for(Q38Chain *ch, Model *m, int need) {
         g_vkc_kv_keep = 0;
         if (!plan) { ch->cap = 0; return 0; }
         ch->dev_rows = ch->ks.on ? ch->ks.rows : mcap;
-        for (int i = ch->lo; i < ch->lo + ch->nl + (ch->mtp_on ? 1 : 0); i++) {
-            if (!q38c_attn_at(c, i)) continue;
-            vkc_free(ch->kc[i]); vkc_free(ch->vc[i]);
-            ch->kv_valid[i] = 0;
-            ch->kc[i] = vkc_buf((size_t)kvo * ch->dev_rows * (ch->kvh ? 2 : 4), VKC_DEV);
-            ch->vc[i] = vkc_buf((size_t)kvo * ch->dev_rows * (ch->kvh ? 2 : 4), VKC_DEV);
-            if (!ch->kc[i] || !ch->vc[i]) { ch->cap = 0; return 0; }
+        /* refused: the room of what is still missing from the tier, once more (a partial chain's second device has none) */
+        int there = q38c_mirror_bufs(ch, m);
+        if (!there && !ch->d) {
+            const size_t all = (size_t)ch->n_attn * ch->dev_rows * row;
+            if (vkt_give_back(all + ((size_t)64 << 20))) there = q38c_mirror_bufs(ch, m);
         }
+        if (!there) { ch->cap = 0; return 0; }
         ch->cap = m->kv_cap; ch->mcap = mcap;
     }
     return 1;
