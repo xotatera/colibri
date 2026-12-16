@@ -3797,7 +3797,9 @@ static int gb_cmp_heat(const void *a, const void *b) {
  * at a third of the speed from there on. Gives how many the pool has. On the engine's thread, nothing in flight. */
 static int gb_to_pool(const int *idx, int n) {
     if (!idx || n < 1 || T.dmax[2] < 1 || !T.c.load || !T.c.release || !T.exp_bytes) return 0;
-    const double room = (double)mem_available() - (double)T.c.ram_later - 2.0 * 1073741824.0;
+    double room = (double)mem_available() - (double)T.c.ram_later - 2.0 * 1073741824.0;
+    const size_t heap = coli_vk_tier_host_heap_room();   /* as at the start: 2 GiB of what the device maps stay free */
+    if (heap && room > (double)heap - 2.0 * 1073741824.0) room = (double)heap - 2.0 * 1073741824.0;
     if (room < (double)T.exp_bytes) return 0;
     if ((double)n * T.exp_bytes > room) n = (int)(room / (double)T.exp_bytes);
     ColiVkPoolStats ph; coli_vk_pool_stats(5, &ph);

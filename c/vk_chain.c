@@ -858,10 +858,18 @@ int vkc_init(void) {
 }
 
 /* ---- frames ---------------------------------------------------------------------- */
+/* A frame's staging buffer: past VKC_STAGE_VRAM in system memory on a discrete card (stage_buf); at VKC_STAGE_MAX a
+ * write that finds it full waits for the frames so far and starts it again (vkc_write). One write past that gets a
+ * buffer its own size, given back with its frame. Each of the VKC_FRAMES frames keeps its buffer, and the memory the
+ * device maps is bounded too (amdgpu: half of the RAM): a K/V growth's upload of 1 GiB in one frame, beside a host pool
+ * of 20 GiB, and the driver had "not enough memory for command submission": the device lost. */
+#define VKC_STAGE_VRAM ((size_t)4 << 20)
+#define VKC_STAGE_MAX ((size_t)64 << 20)
 static void frame_reclaim(VkcFrame *f) {
     for (int i = 0; i < f->ntmp; i++) buf_release(f->tmp[i]);
     f->ntmp = 0;
     f->stage_used = 0;
+    if (f->stage && f->stage->bytes > VKC_STAGE_MAX) { buf_release(f->stage); f->stage = NULL; }
     for (int i = 0; i < f->npools; i++) vkResetDescriptorPool(KC.dev, f->pools[i], 0);
     f->cur_pool = 0;
 }
@@ -1591,7 +1599,6 @@ static int stage_refused(size_t want) {
  * VKC_STAGE_VRAM a staging buffer goes to system memory instead, and a refused one of either kind to the other. It is
  * written once and copied once. A 8192-row prompt chunk's grew to 240 and 452 MiB on a card that the experts and a grown
  * K/V had filled: refused, the frame failed and the chain stopped for the rest of a 30743-token prompt. */
-#define VKC_STAGE_VRAM ((size_t)32 << 20)
 static VkcBuf *stage_buf(size_t want) {
     if (stage_refused(want)) return NULL;
     const int first = want > VKC_STAGE_VRAM && !coli_vk_device_shares_ram() ? VKC_DOWN : VKC_UP;
@@ -1622,10 +1629,17 @@ int vkc_write(VkcBuf *dst, size_t off, const void *src, size_t bytes) {
     /* always through the staging, even into host-visible memory: the copy runs in
      * frame order, after the ops recorded before it (a direct memcpy would not) */
     size_t at = (f->stage_used + 15) & ~(size_t)15;
+    if (f->stage && at + bytes > f->stage->bytes && f->stage->bytes >= VKC_STAGE_MAX && bytes <= VKC_STAGE_MAX &&
+        !f->wait_h && !f->sig_g) {
+        if (!vkc_finish() || !vkc_begin()) return 0;
+        f = open_frame();
+        at = (f->stage_used + 15) & ~(size_t)15;
+    }
     if (!f->stage || at + bytes > f->stage->bytes) {
         /* a new staging buffer; the old one stays alive until the frame comes back */
         size_t want = f->stage ? 2 * f->stage->bytes : VKC_STAGE0;
         while (want < bytes) want *= 2;
+        if (want > VKC_STAGE_MAX) want = bytes > VKC_STAGE_MAX ? (bytes + 65535) & ~(size_t)65535 : VKC_STAGE_MAX;
         VkcBuf *n = stage_buf(want);
         /* refused: the least that holds this write (not the doubled size), then the frames so far done and their
          * staging given back, once more (the same copies in the same order: the bytes do not move) */
