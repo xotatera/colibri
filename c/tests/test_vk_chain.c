@@ -369,6 +369,49 @@ static void test_attn_hk(int S, int pos_base, int H, int KVH, int hd, int use_li
     vkc_free(qb); vkc_free(kb); vkc_free(vb); vkc_free(ob); vkc_free(lb);
     free(q); free(kc); free(vc); free(sel); free(ref);
 }
+/* rows whose short lists reach over many positions (an AMD card's matrix units take them past 16 lists' lengths): every
+ * row n ascending positions of its own, against the exact sums. Returns the calls on the matrix units. */
+static unsigned long long test_attn_far(int S, int pos_base, int H, int KVH, int hd, int n) {
+    const int cap = pos_base + S, selrow = 1 + n, G = H / KVH;
+    const size_t kn = (size_t)KVH * cap * hd, qn = (size_t)S * H * hd;
+    float *q = fvec(qn, 1.f), *kc = fvec(kn, 1.f), *vc = fvec(kn, 1.f), *ref = malloc(qn * sizeof *ref);
+    int *sel = malloc((size_t)S * selrow * sizeof *sel);
+    const float scale = 1.f / sqrtf((float)hd);
+    double *sc = malloc((size_t)n * sizeof *sc);
+    for (int s = 0; s < S; s++) {
+        int *l = sel + (size_t)s * selrow; const int vis = pos_base + s + 1;
+        l[0] = n;
+        for (int j = 0; j < n; j++) {   /* one of each n-th of the positions, the last its own */
+            const int lo = (int)((long long)vis * j / n), hi = (int)((long long)vis * (j + 1) / n);
+            l[1 + j] = j == n - 1 ? vis - 1 : lo + (int)(rnd() % (unsigned)(hi - lo));
+        }
+        for (int h = 0; h < H; h++) {
+            const float *qr = q + ((size_t)s * H + h) * hd, *kb = kc + (size_t)(h / G) * cap * hd, *vb = vc + (size_t)(h / G) * cap * hd;
+            double mx = -1e300, sum = 0;
+            for (int j = 0; j < n; j++) {
+                double a = 0; for (int d = 0; d < hd; d++) a += (double)qr[d] * kb[(size_t)l[1 + j] * hd + d];
+                sc[j] = a * scale; if (sc[j] > mx) mx = sc[j];
+            }
+            for (int j = 0; j < n; j++) { sc[j] = exp(sc[j] - mx); sum += sc[j]; }
+            for (int d = 0; d < hd; d++) {
+                double a = 0; for (int j = 0; j < n; j++) a += sc[j] / sum * vb[(size_t)l[1 + j] * hd + d];
+                ref[((size_t)s * H + h) * hd + d] = (float)a;
+            }
+        }
+    }
+    VkcBuf *qb = up(q, qn), *kb = up(kc, kn), *vb = up(vc, kn), *ob = vkc_buf(qn * 4, VKC_DOWN), *lb = vkc_buf((size_t)S * selrow * 4, VKC_DEV);
+    vkc_begin(); vkc_write(lb, 0, sel, (size_t)S * selrow * 4); vkc_submit(1);
+    VkcAttn p = {S, H, KVH, hd, pos_base, cap, 0, H * hd, hd, 0, 0, 0, 0, 0, H * hd, 0, selrow, scale, 0, 0};
+    VkcStats a, b; vkc_stats(&a);
+    vkc_begin(); int ok = vkc_attn(qb, kb, vb, ob, qb, lb, &p); ok = vkc_submit(1) && ok;
+    vkc_stats(&b);
+    const unsigned long long fl = b.attn_flash_sel - a.attn_flash_sel;
+    const double e = relerr(vkc_ptr(ob), ref, qn, 1e-3);
+    CHECK(ok && e < (fl ? 2e-3 : 2e-5), "attn far S %d pos %d H %d/%d hd %d, lists of %d, %llu on the matrix units: err %.2e", S, pos_base, H, KVH, hd, n, fl, e);
+    vkc_free(qb); vkc_free(kb); vkc_free(vb); vkc_free(ob); vkc_free(lb);
+    free(q); free(kc); free(vc); free(ref); free(sel); free(sc);
+    return fl;
+}
 static void test_attn(int S, int pos_base, int hd, int use_list) { test_attn_hk(S, pos_base, 4, 2, hd, use_list); }
 
 /* chain_vae.comp (Qwen-Image's VAE): a band's 3x3 taps, with and without the 2x upsample,
@@ -4776,6 +4819,9 @@ int main(int argc, char **argv) {
         test_attn_win(40, 0, 32, 4, 128, 128, 16, 0, 1, 0); test_attn_win(90, 900, 32, 4, 128, 128, 129, 230, 1, 0);
         test_attn_win(70, 300, 16, 2, 256, 256, 100, 0, 1, 0); test_attn_win(33, 0, 8, 8, 64, 64, 20, 0, 1, 0);
         test_attn_win(200, 0, 32, 4, 128, 128, 513, 0, 1, 0); test_attn_win(48, 260, 32, 4, 128, 128, 0, 0, 1, 0);
+        const unsigned long long far = test_attn_far(40, 5000, 16, 2, 256, 64) + test_attn_far(130, 7000, 8, 2, 64, 64) +
+                                       test_attn_far(40, 900, 16, 2, 256, 64);
+        printf("  lists over 79, 111 and 15 times their length: %llu of 3 calls on the matrix units\n", far);
         VkcStats s1; vkc_stats(&s1);
         printf("  attention on the matrix units: %llu calls\n", s1.attn_flash - s0.attn_flash);
         /* a kv head's query heads in several workgroups (fa_group): Qwen3.8-27B's 24 over 4 (three pairs

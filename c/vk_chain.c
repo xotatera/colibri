@@ -2291,11 +2291,13 @@ int vkc_attn_flash_rows(void) {
 /* A prompt chunk's rows with a selection list (Qwen3.8's QSA) on the matrix units too: chain_attn_flash
  * masks each key block by the rows' lists. It walks every key block up to the rows' positions where
  * chain_attnb walks a row's list alone, on units 8.5 to 13 times faster, so it takes the rows whose
- * last position is within COLI_VK_ATTN_SEL_FLASH times a list's length (16; 0 = never): past that the
- * blocked shader. Not bit-identical to it (f16 operands), as the plain causal case is not. */
+ * last position is within COLI_VK_ATTN_SEL_FLASH times a list's length (16, on an AMD card 128; 0 = never): past
+ * that the blocked shader. An RX 9070 XT, Qwen4-35B-A3B's lists of 2048: the blocked path 1.65 ms of attention a
+ * prompt token at any position, the matrix units 0.14 at 46000 and 0.27 at 97000 (128 lists is by that slope, not
+ * measured). Not bit-identical to it (f16 operands), as the plain causal case is not. */
 static int attn_sel_k(void) {
     static int k = -1;
-    if (k < 0) { const char *e = getenv("COLI_VK_ATTN_SEL_FLASH"); k = e && *e ? atoi(e) : 16; if (k < 0) k = 0; }
+    if (k < 0) { const char *e = getenv("COLI_VK_ATTN_SEL_FLASH"); k = e && *e ? atoi(e) : KC.amd ? 128 : 16; if (k < 0) k = 0; }
     return k;
 }
 static int attn_sel_flash(const VkcAttn *a) {
