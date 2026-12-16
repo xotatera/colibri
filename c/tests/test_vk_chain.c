@@ -3966,6 +3966,7 @@ static void test_bd(void) {
         test_matmul_bd(t, 1, 16640, 9);     /* x past the staging (16 KiB floats at most): read from the buffer */
         test_matmul_bd(t, 70, 1280, 33);    /* a prompt's rows: the tiled GEMM, partial tiles both ways */
         test_matmul_bd(t, 130, 2560, 160);
+        test_matmul_bd(t, 131, 8192, 4); test_matmul_bd(t, 7, 8192, 8);   /* few rows of weights: an AMD card's GEMV, with rows of x left over */
         {   /* on the matrix units, the 128 tile from 128 rows for the types with no IQ grid */
             int wide = t != GQ_IQ2_XXS && t != GQ_IQ2_XS && t != GQ_IQ3_XXS && t != GQ_IQ3_S && t != GQ_IQ2_S;
             g_bd_wide = 0; test_matmul_bd(t, 127, 1280, 200);

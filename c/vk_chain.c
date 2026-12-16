@@ -1838,34 +1838,8 @@ static int bd_lpr(int I, int O) {
     else while (lpr < 32 && lpr * 6 < I / 32) lpr *= 2;
     return lpr < 1 ? 1 : lpr;
 }
-static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S) {
-    VkBuffer tab = (VkBuffer)coli_vk_block_table_dev(g_kd);
-    if (!KC.bd || !tab) return 0;
-    VkcBind bd[4] = {{x->buf, xb, 0, 0}, {(VkBuffer)ti->wbuf, 0, 0, 0}, {tab, 0, 0, 0}, {y->buf, yb, 0, 1}};
-    x->last_frame = y->last_frame = KC.serial;
-    KC.kind = PK_GEMV;
-    /* a prompt's rows: the tiled GEMM, each weight decoded once for 64 rows of x; not a
-     * speculative verify's (vkc_gemm_rows(0)): its rows past 4 the GEMV a row each, a decode
-     * step's bits (the tiles gave a verify of 5 or 6 rows other bits, and speculative decoding's
-     * output then followed the drafts' count) */
-    VkPipeline gp = S > 4 && KC.gemm_rows != 0 && ti->fmt < 164 && ti->I % 64 == 0 ? bdg_pipe(ti->fmt - 100, ti->rowWords) : VK_NULL_HANDLE;
-    if (gp) {
-        struct VkcPC pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs};
-        KC.kind = PK_GEMM;
-        /* 128 x 128 where the rows fill it, on the matrix units */
-        VkPipeline wp = S >= 128 && gp == KC.bdgc[ti->fmt - 100] ? bdgw_pipe(ti->fmt - 100) : VK_NULL_HANDLE;
-        if (wp) {
-            int ok = record(wp, bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + 127) / 128), (uint32_t)((S + 127) / 128), 1);
-            KC.st.matmuls += ok; KC.st.gemms += ok; KC.st.tile_gemms += ok; KC.st.tile_wide += ok;
-            return ok;
-        }
-        int ok = record(gp, bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + 63) / 64), (uint32_t)((S + 63) / 64), 1);
-        KC.st.matmuls += ok; KC.st.gemms += ok;
-        if (gp == KC.bdgc[ti->fmt - 100]) KC.st.tile_gemms += ok;   /* on the matrix units */
-        return ok;
-    }
-    /* a speculative verify's rows (S <= 4) share each weight's decode */
-    int nr = S <= 4 ? S : 1;
+/* the GEMV of a block-format matrix: S rows of x, nr (1 to 4, a divisor of S) a workgroup */
+static int matmul_bd_gemv(const ColiVkTensorInfo *ti, const VkcBind *bd, int S, int nr) {
     VkPipeline v = ti->fmt < 164 && ti->I % 32 == 0 ? bdv8_pipe(ti->fmt - 100, nr, ti->rowWords, ti->I) : VK_NULL_HANDLE;
     if (v) KC.st.gemv_i8++;
     else if (ti->fmt < 164 && ti->I % 32 == 0) v = bdv_pipe(ti->fmt - 100, nr, ti->rowWords, ti->I);
@@ -1886,6 +1860,44 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
     }
     KC.st.matmuls += ok;
     return ok;
+}
+static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S) {
+    VkBuffer tab = (VkBuffer)coli_vk_block_table_dev(g_kd);
+    if (!KC.bd || !tab) return 0;
+    VkcBind bd[4] = {{x->buf, xb, 0, 0}, {(VkBuffer)ti->wbuf, 0, 0, 0}, {tab, 0, 0, 0}, {y->buf, yb, 0, 1}};
+    x->last_frame = y->last_frame = KC.serial;
+    KC.kind = PK_GEMV;
+    /* a prompt's rows: the tiled GEMM, each weight decoded once for 64 rows of x; not a
+     * speculative verify's (vkc_gemm_rows(0)): its rows past 4 the GEMV a row each, a decode
+     * step's bits (the tiles gave a verify of 5 or 6 rows other bits, and speculative decoding's
+     * output then followed the drafts' count) */
+    VkPipeline gp = S > 4 && KC.gemm_rows != 0 && ti->fmt < 164 && ti->I % 64 == 0 ? bdg_pipe(ti->fmt - 100, ti->rowWords) : VK_NULL_HANDLE;
+    /* few rows of weights: a tile has 64 or 128 of them, so each workgroup walked all of I for a handful and most of
+     * the device stood idle. The GEMV instead, four rows of x a workgroup (an RX 9070 XT, 512 rows of x: 4 x 8192
+     * Q8_0 540 -> 27 us; 256 x 8192 is the tiles', 592 against 1594) */
+    const int s4 = S & ~3;
+    if (gp && KC.amd && ti->I >= 8192 && ti->O <= 8 && ((size_t)s4 * ti->O * 4) % KC.align == 0) {
+        if (!matmul_bd_gemv(ti, bd, s4, 4)) return 0;
+        if (s4 == S) return 1;
+        bd[0].off += (size_t)s4 * ti->I * 4; bd[3].off += (size_t)s4 * ti->O * 4;
+        return matmul_bd_gemv(ti, bd, S - s4, S - s4);
+    }
+    if (gp) {
+        struct VkcPC pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs};
+        KC.kind = PK_GEMM;
+        /* 128 x 128 where the rows fill it, on the matrix units */
+        VkPipeline wp = S >= 128 && gp == KC.bdgc[ti->fmt - 100] ? bdgw_pipe(ti->fmt - 100) : VK_NULL_HANDLE;
+        if (wp) {
+            int ok = record(wp, bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + 127) / 128), (uint32_t)((S + 127) / 128), 1);
+            KC.st.matmuls += ok; KC.st.gemms += ok; KC.st.tile_gemms += ok; KC.st.tile_wide += ok;
+            return ok;
+        }
+        int ok = record(gp, bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + 63) / 64), (uint32_t)((S + 63) / 64), 1);
+        KC.st.matmuls += ok; KC.st.gemms += ok;
+        if (gp == KC.bdgc[ti->fmt - 100]) KC.st.tile_gemms += ok;   /* on the matrix units */
+        return ok;
+    }
+    return matmul_bd_gemv(ti, bd, S, S <= 4 ? S : 1);   /* a speculative verify's rows (S <= 4) share each weight's decode */
 }
 static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S) {
     if (ti->fmt >= 100) {
