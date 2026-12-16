@@ -3790,6 +3790,38 @@ static int gb_cmp_heat(const void *a, const void *b) {
     return h[0] < k[0] ? -1 : h[0] > k[0] ? 1 : (h[1] < k[1] ? -1 : h[1] > k[1]);
 }
 #endif
+#ifndef VKT_NO_GIVE_BACK
+/* A host pool short of every expert (not T.full): the experts a give-back put out of the tier (slots `idx`), read again
+ * by the engine's loader into the host pool, which grows by them where RAM allows. An expert in neither pool is cold: a
+ * prompt layer with one leaves the dense chain's staging, and a conversation whose K/V had taken 512 MiB read its prompts
+ * at a third of the speed from there on. Gives how many the pool has. On the engine's thread, nothing in flight. */
+static int gb_to_pool(const int *idx, int n) {
+    if (!idx || n < 1 || T.dmax[2] < 1 || !T.c.load || !T.c.release || !T.exp_bytes) return 0;
+    const double room = (double)mem_available() - (double)T.c.ram_later - 2.0 * 1073741824.0;
+    if (room < (double)T.exp_bytes) return 0;
+    if ((double)n * T.exp_bytes > room) n = (int)(room / (double)T.exp_bytes);
+    ColiVkPoolStats ph; coli_vk_pool_stats(5, &ph);
+    const size_t more = (size_t)n * T.exp_bytes + T.exp_bytes;
+    if (ph.limit) { coli_vk_tier_pool_limit_dev(2, ph.limit + more); T.h_budget = ph.limit + more; }
+    const int was = T.dres[2];
+    T.dmax[2] += n; T.max_resident += n;
+    for (int k = 0; k < n; k++) {
+        const int layer = idx[k] / T.c.experts, eid = idx[k] % T.c.experts;
+        VSlot *v = &T.s[idx[k]];
+        if (v->state != VS_NONE) continue;
+        VktExpertSrc src; void *h = NULL;
+        memset(&src, 0, sizeof src);
+        if (!T.c.load(T.c.load_ctx, layer, eid, &src, &h)) continue;
+        ColiVkTensor *t[3] = {NULL, NULL, NULL};
+        const int r = src.g && src.u && src.d ? upload(2, layer, src.g, src.u, src.d, src.gs, src.us, src.ds, t) : 0;
+        T.c.release(T.c.load_ctx, h);
+        v->state = VS_QUEUED; set_place(v, 2); T.queued++; T.dque[2]++;
+        push_done(layer, eid, r > 0, r < 0, t, NULL);
+    }
+    quiesce();
+    return T.dres[2] - was;
+}
+#endif
 size_t vkt_give_back(size_t bytes) {
 #ifdef VKT_NO_GIVE_BACK
     (void)bytes; return 0;
@@ -3822,7 +3854,7 @@ size_t vkt_give_back(size_t bytes) {
     qsort(hp, (size_t)nb, 2 * sizeof *hp, gb_cmp_heat);
     uint64_t got = 0;
     for (int q = 0; q < nb && got < bytes; q++) { const int k = (int)hp[2 * q + 1]; if (bb[k]) { pick[k] = 1; got += bb[k]; } }
-    int moved = 0, out = 0;
+    int moved = 0, out = 0, ngone = 0, *gone = T.full ? NULL : malloc(n * sizeof *gone);
     for (size_t i = 0; i < n && got; i++) {
         VSlot *v = &T.s[i];
         if (v->state != VS_RESIDENT || v->dev != 0 || !v->ex || v->host || kind_of((int)(i / T.c.experts))) continue;
@@ -3847,6 +3879,7 @@ size_t vkt_give_back(size_t bytes) {
             }
             v->state = VS_EVICT; T.resident--; T.dres[0]--;
             T.evict[T.nevict++] = (int)i; out++;
+            if (gone) gone[ngone++] = (int)i;
         }
         T.evictions++;
         note_change((int)i);
@@ -3879,10 +3912,12 @@ size_t vkt_give_back(size_t bytes) {
     }
     T.budget = T.budget > gave ? T.budget - (size_t)gave : 0;
     T.gb_owed_bytes += (size_t)gave;
+    const int pooled = gb_to_pool(gone, ngone);
+    free(gone);
     coli_vk_pool_stats(1, &st);
     char hb[32], hc[32];
     fprintf(stderr, VKT_TAG " tier %s: %s of device memory back for the dense chain (%d experts to the host pool, %d out of the tier; "
-            "the tier's pool now %s in %d blocks)\n", T.engine, human((double)gave, hb, sizeof hb), moved, out,
+            "the tier's pool now %s in %d blocks)\n", T.engine, human((double)gave, hb, sizeof hb), moved + pooled, out - pooled,
             human((double)st.total, hc, sizeof hc), st.blocks);
     return (size_t)gave;
 #endif
