@@ -4869,8 +4869,9 @@ static void q38_draft_head_build(Model *m) {
 #ifdef COLI_VULKAN
 static int q38c_draft_logits(Model *m,float *logit,const float *x);   /* qwen38_chain.h */
 static int q38c_mtp_rows(Model *m,const float *streams,const int *next,int S,int pos_base,float *logit,
-                         float *hidden,int settle);   /* qwen38_chain.h: the head's layer on the device */
+                         float *hidden,int settle,int *pick,float *pick_p);   /* qwen38_chain.h: the head's layer on the device */
 static void q38c_mtp_host(Model *m,int pos);
+static float q38_draft_p(const float *l,int n,int best);
 #endif
 #ifdef COLI_CUDA
 static int q38cc_mtp_rows(Model *m,const float *streams,const int *next,int S,int pos_base,float *logit,
@@ -4926,9 +4927,9 @@ static void q38_dho_reload(Q38Weight *w) {
     }
     pthread_mutex_unlock(&g_q38_dho_mx);
 }
-/* The CPU scores the draft list from the int8 rows of the lm_head. */
+/* The CPU scores the draft list from the int8 rows of the lm_head; a GGUF's blocks are scored on the device. */
 static int q38_dho_keeps_host_copy(const Q38Weight *w) {
-    return g_q38_dho_model->draft_vocab&&w==&g_q38_dho_model->lm_head;
+    return g_q38_dho_model->draft_vocab&&w==&g_q38_dho_model->lm_head&&w->q8;
 }
 static void q38_dho_drop(Q38Weight *w,size_t *bytes,int *n) {
     if(!w->vk_res||w->vk_gone||!q38_vk_dense_ok(w)||!w->vk_name||!q38_vk_tensor(w)||q38_dho_keeps_host_copy(w))return;
@@ -7531,8 +7532,10 @@ static void q38_mtp_rows(Model *m,const float *streams,const int *next,int S,int
     Cfg *c=&m->c; int H=c->hidden,W=c->hc_width,C=c->hc_count;
 #ifdef COLI_VULKAN
     float *logit=draft?falloc(c->vocab):NULL;
-    int ran=q38c_mtp_rows(m,streams,next,S,pos_base,logit,hidden,1);   /* the dense chain runs the head's layer */
-    if(ran&&draft){
+    int vk_pick=-1;float vk_p=0.f;
+    int ran=q38c_mtp_rows(m,streams,next,S,pos_base,logit,hidden,1,draft&&!g_q38_mtp_dump?&vk_pick:NULL,&vk_p);   /* the dense chain runs the head's layer */
+    if(ran==2){*draft=vk_pick;m->mtp_p=vk_p;}   /* the draft list scored on the device */
+    else if(ran&&draft){
         *draft=q38_argmax(logit,c->vocab);
         m->mtp_p=q38_draft_p(logit,c->vocab,*draft);
         if(g_q38_mtp_dump)q38_mtp_dump_record(m,logit,(Q38MtpDumpRow){pos_base+S-1,next[S-1]});
@@ -7632,7 +7635,10 @@ static int q38_mtp_draft_more(Model *m,float *hidden,int tok,int row) {
 #ifdef COLI_VULKAN
     {   /* the dense chain runs the head's layer: its tail row at `row`, hidden in and out */
         float *lo=falloc(c->vocab);
-        if(q38c_mtp_rows(m,hidden,&tok,1,row,lo,hidden,0)){int d=q38_argmax(lo,c->vocab);m->mtp_p=q38_draft_p(lo,c->vocab,d);free(lo);return d;}
+        int d=-1;float p=0.f;
+        const int ran=q38c_mtp_rows(m,hidden,&tok,1,row,lo,hidden,0,&d,&p);
+        if(ran==1){d=q38_argmax(lo,c->vocab);p=q38_draft_p(lo,c->vocab,d);}
+        if(ran){m->mtp_p=p;free(lo);return d;}
         free(lo);
         q38c_mtp_host(m,row);
     }

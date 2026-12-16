@@ -3812,6 +3812,30 @@ static void test_matmul_bd(int t, int S, int I, int O) {
     coli_vk_tensor_free(tt); vkc_free(xb); vkc_free(yb);
     free(w); free(W); free(x); free(y); free(ref);
 }
+/* vkc_matmul_rows: a list's outputs are the whole matrix's at S = 1, bit for bit, in the list's order */
+static void test_matmul_rows(int t, int I, int O, int n) {
+    const int bl = GQ_TYPES[t].blck, by = GQ_TYPES[t].bytes;
+    const size_t rb = (size_t)gq_row_bytes(t, I);
+    uint8_t *w = malloc(rb * O);
+    for (size_t i = 0; i < rb * O; i++) w[i] = (uint8_t)rnd();
+    for (int o = 0; o < O; o++) for (int b = 0; b < I / bl; b++) bd_fix(t, w + (size_t)o * rb + (size_t)b * by);
+    float *x = fvec((size_t)I, 1.f);
+    ColiVkTensor *tt = NULL;
+    if (!coli_vk_tensor_ensure(&tt, w, NULL, 100 + t, I, O, 0)) { CHECK(0, "matmul_rows %s: upload", gq_type_name(t)); free(w); free(x); return; }
+    VkcBuf *xb = up(x, (size_t)I), *yb = vkc_buf((size_t)O * 4, VKC_DEV), *lb = vkc_buf((size_t)n * 4, VKC_DEV), *ids = vkc_buf((size_t)n * 4, VKC_UP);
+    int *id = vkc_ptr(ids);
+    for (int j = 0; j < n; j++) id[j] = (int)(rnd() % (unsigned)O);
+    id[0] = O - 1; id[n - 1] = 0;
+    vkc_moe_set_idot(0);
+    vkc_begin(); const int ok = vkc_matmul(tt, xb, 0, yb, 0, 1) && vkc_matmul_rows(tt, xb, 0, ids, lb, 0, n); vkc_submit(1);
+    vkc_moe_set_idot(-1);
+    float *y = down(yb, 0, (size_t)O), *l = down(lb, 0, (size_t)n);
+    int diff = 0;
+    for (int j = 0; j < n; j++) diff += memcmp(&l[j], &y[id[j]], 4) != 0;
+    CHECK(ok && vkc_matmul_rows_ok(tt) && !bad(l, (size_t)n) && diff == 0, "matmul_rows %s %d of [%d x %d]: %d differ", gq_type_name(t), n, O, I, diff);
+    coli_vk_tensor_free(tt); vkc_free(xb); vkc_free(yb); vkc_free(lb); vkc_free(ids);
+    free(w); free(x); free(y); free(l);
+}
 /* DeepSeek V4.1's wo_a as deepseek_v41_chain.h runs a GGUF's (v41c_wo_a): og groups of ol
  * rows, each group's rows a matrix of its own in the file's blocks. One row multiplies its
  * groups' slices in place; more rows go to group-major order (vkc_copy_regions), a GEMM a
@@ -3908,6 +3932,9 @@ static void test_bd(void) {
         if ((int)k < nstep) { test_matmul_bd_i8(t, 1, 2560, 130); test_matmul_bd_i8(t, 3, 1280, 33); test_matmul_bd_i8(t, 4, 256, 70); }
     }
     printf("matmul_bd: %zu block types\n", sizeof types / sizeof *types);
+    const int lt[] = {GQ_Q8_0, GQ_Q2_K, GQ_Q3_K, GQ_Q4_K, GQ_Q5_K, GQ_Q6_K};
+    for (size_t k = 0; k < sizeof lt / sizeof *lt; k++) { test_matmul_rows(lt[k], 2048, 5000, 777); test_matmul_rows(lt[k], 256, 70, 3);
+        test_matmul_rows(lt[k], 2048, 40000, 32000); }   /* past 256 workgroups: each takes several blocks of rows */
     /* DeepSeek V4.1's wo_a (Q6_K in unsloth's GGUFs): its groups' shape, one row and a chunk's */
     test_matmul_bd(GQ_Q6_K, 1, 4096, 1024); test_matmul_bd(GQ_Q6_K, 40, 4096, 1024);
     test_woa_groups(GQ_Q6_K, 1, 8, 1024, 4096); test_woa_groups(GQ_Q6_K, 24, 8, 1024, 4096);

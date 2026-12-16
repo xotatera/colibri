@@ -1004,6 +1004,12 @@ static void q38_vocab_decide(Model *m, const char *snap) {
     if (q38cc_head_on_card(m))   /* the list scored on the card: a longer one costs little there */
         top0 = m->c.vocab > DRAFT_VOCAB_BIG_VOCAB ? DRAFT_VOCAB_CARD_TOP_BIG : DRAFT_VOCAB_CARD_TOP;
 #endif
+    int vk_list = 0;   /* the Vulkan chain scores the list from the lm_head's blocks on the device (q38c_mtp_rows) */
+#ifdef COLI_VULKAN
+    const int hf = q38_vk_fmt(&m->lm_head);
+    vk_list = q38c_mtp_planned(m) && (hf == 108 || (hf >= 110 && hf <= 114));   /* vkc_matmul_rows's types */
+    if (vk_list) top0 = m->c.vocab > DRAFT_VOCAB_BIG_VOCAB ? DRAFT_VOCAB_CARD_TOP_BIG : DRAFT_VOCAB_CARD_TOP;
+#endif
     int top = q38_env_int_in_range("Q38_MTP_VOCAB", top0 < m->c.vocab ? top0 : m->c.vocab, 0, m->c.vocab);
     if (!top || g_q38_mtp_dump) return;
     if (m->draft_codes) {
@@ -1011,9 +1017,9 @@ static void q38_vocab_decide(Model *m, const char *snap) {
                         "vocabulary from its own copy of the lm_head\n");
         return;
     }
-    int card = 0;   /* the CUDA chain scores the list from the lm_head on the card (q38cc_mtp_rows) */
+    int card = vk_list;   /* the CUDA chain scores the list from the lm_head on the card (q38cc_mtp_rows) */
 #ifdef COLI_CUDA
-    card = q38cc_env_on();
+    card |= q38cc_env_on();
 #endif
     if (!m->lm_head.q8 && !card) {
         fprintf(stderr, "[qwen38 MTP] draft vocabulary: the lm_head has no int8 rows on the host, "
@@ -4124,7 +4130,9 @@ int main(int argc, char **argv) {
         g_q38_mtp_dump=fopen(getenv("Q38_MTP_DUMP"),"wb");
         if(!g_q38_mtp_dump){perror(getenv("Q38_MTP_DUMP"));return 1;}
     }
-    q38_vocab_decide(&m, snap);   /* the draft list or the whole vocabulary, before COLI_VK_DENSE_HOST releases the lm_head rows */
+#ifndef COLI_VULKAN
+    q38_vocab_decide(&m, snap);   /* the draft list or the whole vocabulary */
+#endif
     q38_expert_report(&m, cap);         /* expert format, bytes per expert, what the cache costs */
 #ifdef COLI_VULKAN
     /* After the trunk is int8: those rows upload at their first matmul. No
@@ -4142,6 +4150,7 @@ int main(int argc, char **argv) {
      * start (q38c_mux_init), as it did here before */
     q38c_start(&m);      /* the layers that fit the device, before anything of the chain goes up (a partial chain placed now; qwen38_chain.h) */
     if(g_vk_chain&&!vkc_init())g_vk_chain=0;
+    q38_vocab_decide(&m, snap);   /* the draft list or the whole vocabulary: after the chain, which can score the list, and before COLI_VK_DENSE_HOST releases the lm_head rows */
     q38_dho_start(&m);   /* COLI_VK_DENSE_HOST: the trunk on the device only, before the tier sizes its budget */
 #endif
     if(is_ref)ref_logits=read_reference_logits(ref_root,m.c.vocab);

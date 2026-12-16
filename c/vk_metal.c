@@ -422,6 +422,11 @@ int vkc_matmul_epi(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, 
     (void)epi; (void)fc;
     return vkc_matmul(t, x, xo, y, yo, S) ? -1 : 0;   /* the caller's element-wise step follows */
 }
+int vkc_matmul_rows_ok(ColiVkTensor *t) { (void)t; return 0; }
+int vkc_matmul_rows(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *ids, VkcBuf *y, size_t yo, int n) {
+    (void)t; (void)x; (void)xo; (void)ids; (void)y; (void)yo; (void)n;
+    return 0;
+}
 int vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S) {
     if (!vkc_ready() || !t || !x || !y || S < 1) return 0;
     size_t xb = (size_t)S * t->I * 4, yb = (size_t)S * t->O * 4;

@@ -133,6 +133,11 @@ int  vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int
 /* vkc_matmul with chain_ew.comp's VKC_EW_HC_LOW or VKC_EW_HC_INJ (fc its divisor) on the outputs in the GEMV's own
  * dispatch: 1 so, -1 the matmul recorded without it (the caller's vkc_ew follows), 0 refused */
 int  vkc_matmul_epi(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S, int epi, float fc);
+/* y[n] = x[I] @ the rows ids[0..n) (ints, each below the tensor's O) of a block tensor whose type reads no table, each
+ * the bits of vkc_matmul's float form at S = 1: a draft's scores over a list of tokens. 0: not this tensor, nothing
+ * recorded (vkc_matmul then). vkc_matmul_rows_ok: whether it takes the tensor. */
+int  vkc_matmul_rows(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *ids, VkcBuf *y, size_t yo, int n);
+int  vkc_matmul_rows_ok(ColiVkTensor *t);
 /* Rows from which vkc_matmul takes the tiled GEMM: -1 = the backend's rule (S >= 2 and
  * S*O >= 4096), 0 = never (an MTP verify, whose rows must get a decode step's bits). */
 void vkc_gemm_rows(int rows);

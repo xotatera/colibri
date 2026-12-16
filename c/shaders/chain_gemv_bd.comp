@@ -32,6 +32,9 @@ layout(local_size_x = 256) in;
 layout(constant_id = 0) const int XS = 2048;
 layout(constant_id = 1) const int T = 12;
 layout(constant_id = 2) const int NR = 1;   // rows of x a workgroup (1..4): the pipeline's
+// LIST 1 (vkc_matmul_rows): output o is the matrix's row gt[o], O the list's length; binding 2 holds the list, so
+// only for the types that read no table there
+layout(constant_id = 4) const int LIST = 0;
 #ifdef IDOT
 layout(constant_id = 3) const int XQ = 256;  // uvec4s of a row's codes: 16 XQ inputs at most
 #endif
@@ -110,7 +113,7 @@ void main() {
 #else
     if (staged) for (int k = tid; k < nr * i4; k += 256) xs[bs_xs(uint(k))] = x4[s0 * i4 + k];
 #endif
-    bs_tables_fill(T, tid);
+    if (LIST == 0) bs_tables_fill(T, tid);
     barrier();
     int sg = int(gl_SubgroupID), sgs = int(gl_SubgroupSize);
     int lpr = min(p.lpr, sgs), rps = sgs / lpr;
@@ -120,7 +123,7 @@ void main() {
     for (int o0 = (int(gl_WorkGroupID.x) * nsg + sg) * rps; o0 < p.O; o0 += stride) {
         int o = o0 + sub;
         bool live = o < p.O;
-        uint rb = uint(min(o, p.O - 1)) * uint(p.rowWords) * 4u, n = live ? steps : 0u;
+        uint on = uint(min(o, p.O - 1)), rb = (LIST != 0 ? gt[on] : on) * uint(p.rowWords) * 4u, n = live ? steps : 0u;
         [[unroll]] for (int r = 0; r < NR; r++) g_acc[r] = 0.0;
 #ifdef IDOT
         for (uint q = uint(lane); q < n; q += uint(lpr)) bsi_step(T, rb, min(q, steps - 1u));

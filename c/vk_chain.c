@@ -118,7 +118,7 @@ typedef struct {
     VkShaderModule mod[P_NPIPE], mod_gemm, mod_dnrec;
     VkShaderModule mod_gv2; VkPipeline gv2; int gv2_floats;   /* chain_gemv2.comp: int8 decode GEMVs (COLI_VK_CHAIN_GEMV2), x staged up to gv2_floats */
     VkShaderModule mod_bd; VkPipeline bd;   /* qmatmul_bd.comp: the block formats (a GGUF's matrices, blockdec.glsl); none without the file */
-    VkShaderModule mod_bdv; VkPipeline bdv[4][64][10]; uint8_t bdv_tried[4][64][10]; int bdv_xs;   /* chain_gemv_bd.comp: a pipeline per (rows, ggml type, staging size), made on first use */
+    VkShaderModule mod_bdv; VkPipeline bdv[4][64][10]; uint8_t bdv_tried[4][64][10]; int bdv_xs; VkPipeline bdl[64]; uint8_t bdl_tried[64];   /* chain_gemv_bd.comp: a pipeline per (rows, ggml type, staging size), made on first use */
     VkShaderModule mod_bdv8; VkPipeline bdv8[4][64][10]; uint8_t bdv8_tried[4][64][10];   /* chain_gemv_bd_i8.spv: the same in the CPU's integer form, by its codes' size */
     VkShaderModule mod_bdg; VkPipeline bdg[64]; uint8_t bdg_tried[64];   /* qmatmul_gemm_bd.comp: a prompt's rows, a pipeline per ggml type */
     VkShaderModule mod_fetch; VkPipeline fetch; uint8_t fetch_tried;      /* chain_fetch.comp (vkc_fetch) */
@@ -1985,6 +1985,42 @@ int vkc_matmul_epi(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, 
     if (g_mm_epi_done && g_mm_epi_plain) return 0;   /* some rows with it, some without: no path does that */
     KC.st.gemv_epi += done;
     return done ? 1 : -1;
+}
+/* chain_gemv_bd.comp over a list of rows (LIST): the types whose decoder reads no table, its binding the list's */
+static VkPipeline bdl_pipe(const ColiVkTensorInfo *ti) {
+    const int t = ti->fmt - 100;
+    if (!(t == 8 || (t >= 10 && t <= 14)) || !KC.mod_bdv || ti->I % 32 || ((t == 12 || t == 13) && ti->rowWords % 4)) return VK_NULL_HANDLE;
+    if (!KC.bdl_tried[t]) {
+        KC.bdl_tried[t] = 1;
+        int32_t v[4] = {stage_vec4(KC_STAGES, KC.bdv_xs), t, 1, 1};
+        VkSpecializationMapEntry me[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {4, 12, 4}};
+        VkSpecializationInfo si = {4, me, sizeof v, v};
+        KC.bdl[t] = make_pipe(KC.mod_bdv, &si);
+    }
+    return KC.bdl[t];
+}
+int vkc_matmul_rows_ok(ColiVkTensor *t) {
+    ColiVkTensorInfo ti;
+    return vkc_ready() && vkc_tensor_info(t, &ti) && bdl_pipe(&ti) != VK_NULL_HANDLE;
+}
+int vkc_matmul_rows(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *ids, VkcBuf *y, size_t yo, int n) {
+    ColiVkTensorInfo ti;
+    if (!open_frame() || KC.lost || n < 1 || !vkc_tensor_info(t, &ti)) return 0;
+    const size_t xb = xo * 4, yb = yo * 4;
+    VkPipeline v = bdl_pipe(&ti);
+    if (!v || xb % KC.align || yb % KC.align || xb + (size_t)ti.I * 4 > x->bytes || yb + (size_t)n * 4 > y->bytes ||
+        (size_t)n * 4 > ids->bytes) return 0;
+    VkcBind bd[4] = {{x->buf, xb, 0, 0}, {(VkBuffer)ti.wbuf, 0, 0, 0}, {ids->buf, 0, 0, 0}, {y->buf, yb, 0, 1}};
+    x->last_frame = y->last_frame = ids->last_frame = KC.serial;
+    KC.kind = PK_GEMV;
+    int lpr = 1; while (lpr < 32 && lpr * 6 < ti.I / 32) lpr *= 2;   /* matmul_bd's */
+    struct { int fmt, S, I, O, rowWords, gs, lpr, nr, epi; float fc; } pc = {ti.fmt, 1, ti.I, n, ti.rowWords, ti.gs, lpr, 1, 0, 0.f};
+    const int rows_wg = 256 / lpr; int wg = (n + rows_wg - 1) / rows_wg; if (wg > 256) wg = 256;
+    if (KC.prof == 2) g_prof_shape = (uint64_t)(ti.fmt & 0xff) << 56 | (uint64_t)1 << 48 | (uint64_t)(n & 0xffffff) << 24 | (uint64_t)(ti.I & 0xffffff);
+    const int ok = record(v, bd, 4, &pc, sizeof pc, (uint32_t)wg, 1, 1);
+    g_prof_shape = 0;
+    KC.st.matmuls += ok;
+    return ok;
 }
 int vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S) {
     ColiVkTensorInfo ti;
@@ -4408,6 +4444,7 @@ void vkc_shutdown(void) {
     for (int r = 0; r < 4; r++) for (int t = 0; t < 64; t++) for (int b = 0; b <= KC_STAGES; b++)
         if (KC.bdv[r][t][b]) vkDestroyPipeline(KC.dev, KC.bdv[r][t][b], NULL);
     for (int t = 0; t < 64; t++) if (KC.bdg[t]) vkDestroyPipeline(KC.dev, KC.bdg[t], NULL);
+    for (int t = 0; t < 64; t++) if (KC.bdl[t]) vkDestroyPipeline(KC.dev, KC.bdl[t], NULL);
     if (KC.mod_bdg) vkDestroyShaderModule(KC.dev, KC.mod_bdg, NULL);
     if (KC.fetch) vkDestroyPipeline(KC.dev, KC.fetch, NULL);
     if (KC.mod_fetch) vkDestroyShaderModule(KC.dev, KC.mod_fetch, NULL);

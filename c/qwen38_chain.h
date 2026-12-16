@@ -103,6 +103,8 @@ typedef struct {
     VkcBuf *ones;                     /* rows x C ones: the head's fc_embedding row added to each stream */
     VkcDmoe dm_mtp;                   /* the head's routed experts in the frame (its layer whole in the tier) */
     unsigned long long mtp_rows;      /* the head's rows run here */
+    VkcBuf *dv_ids; const DraftVocab *dv_at; unsigned long long dv_gen; int dv_n;   /* the draft list as the device reads it */
+    unsigned long long list_drafts;   /* drafts scored over it (vkc_matmul_rows), the rest over the whole vocabulary */
     unsigned long long mtp_kv_only;   /* of them, a prompt's rows whose MLP the head skipped */
     unsigned long long pc_took, pc_staged;   /* prompts whose host pool experts the CPU computed, and those staged (q38c_pc_take) */
     int kvh;                                   /* the K/V mirrors in float16 (q38c_kvh_want; whole mirrors only) */
@@ -2258,9 +2260,11 @@ static void q38c_mtp_host(Model *m, int pos) {
  * draft reads). settle: settled pairs (the head's rows end there, mtp_len), else a deeper
  * draft's tail row, which the settled pair at that row overwrites before anything reads past
  * it. 0: not here (the CPU runs it); a frame that fails gives the device up, the state on
- * the CPU (q38c_recover), and the CPU runs it too. */
+ * the CPU (q38c_recover), and the CPU runs it too. With `pick` and the model's draft list (draft_vocab.h), only the
+ * listed rows of lm_head are scored (vkc_matmul_rows): the best goes to *pick, its probability to *pick_p, logit is
+ * left alone and 2 is returned; else 1. */
 static int q38c_mtp_rows(Model *m, const float *streams, const int *next, int S, int pos_base, float *logit,
-                         float *hidden, int settle) {
+                         float *hidden, int settle, int *pick, float *pick_p) {
     Q38Chain *ch = q38c_of(m, 0);
     if (!g_vk_chain || qt_ready() || !ch || !ch->ok || ch->failed || !ch->mtp_on || S < 1 || vkc_lost()) return 0;
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, E = c->experts, V = c->vocab, L = c->layers;
@@ -2286,6 +2290,16 @@ static int q38c_mtp_rows(Model *m, const float *streams, const int *next, int S,
     if (!emb || !q38c_scratch(ch, m, rows) || (hidden && !q38c_res(&ch->hypd, (size_t)rows * W, VKC_DOWN)) ||
         !q38c_res(&ch->ones, (size_t)rows * C, VKC_DEV)) { free(emb); vkc_device(was); return 0; }
     for (int k = 0; k < rows * C; k++) ones[k] = 1.f;
+    /* the list in memory the device reads: whole after a rebuild, else the ids added since (no frame that reads it is
+     * in flight: each draft's is waited for) */
+    const DraftVocab *dv = pick && logit ? m->draft_vocab : NULL;
+    const int vn = dv ? dv->list_n : 0;
+    const int voc = vn > 0 && vkc_matmul_rows_ok(q38c_t(&m->lm_head)) && q38c_res(&ch->dv_ids, (size_t)V, VKC_UP);
+    if (voc) {
+        const int from = ch->dv_at == dv && ch->dv_gen == dv->list_gen && vn >= ch->dv_n ? ch->dv_n : 0;
+        memcpy((int *)vkc_ptr(ch->dv_ids) + from, dv->list + from, (size_t)(vn - from) * sizeof(int));
+        ch->dv_at = dv; ch->dv_gen = dv->list_gen; ch->dv_n = vn;
+    }
     /* the rows from pos_base on are rewritten: the mirror's watermarks behind them */
     if (ch->kv_valid[L] > pos_base) { ch->kv_valid[L] = pos_base; vkc_kv_lower(&ch->ks, ch->attn_ord[L], pos_base); }
     if (ch->pk_valid[L] > pos_base / R) ch->pk_valid[L] = pos_base / R;
@@ -2353,7 +2367,8 @@ static int q38c_mtp_rows(Model *m, const float *streams, const int *next, int S,
         if (ok && last && hidden) ok = vkc_copy(ch->hypd, 0, ch->hyper, (size_t)(n - 1) * W, (size_t)W);
         if (ok && last && logit)
             ok = q38c_gr_read(ch, m, &m->mtp_mixer, ch->o_mtp_mix, n, NULL) &&
-                 vkc_matmul(q38c_t(&m->lm_head), ch->mixed, (size_t)(n - 1) * H, ch->outd, 0, 1);
+                 (voc ? vkc_matmul_rows(q38c_t(&m->lm_head), ch->mixed, (size_t)(n - 1) * H, ch->dv_ids, ch->outd, 0, vn)
+                      : vkc_matmul(q38c_t(&m->lm_head), ch->mixed, (size_t)(n - 1) * H, ch->outd, 0, 1));
         ok = ok && vkc_submit(1);
         if (!ok) goto lost;
         if (in_frame) {   /* the frame's books: the head's K/V rows down, the tier's heat from its ids */
@@ -2365,13 +2380,19 @@ static int q38c_mtp_rows(Model *m, const float *streams, const int *next, int S,
             m->mtp_len = pb + n;
         }
         if (last && hidden) memcpy(hidden, vkc_ptr(ch->hypd), (size_t)W * sizeof(float));
-        if (last && logit) { memcpy(logit, vkc_ptr(ch->outd), (size_t)V * sizeof(float)); ch->drafts++; }
+        if (last && voc) {
+            const float *sc = (const float *)vkc_ptr(ch->outd);
+            int at = 0;   /* the lowest id on a tie, as over the whole vocabulary */
+            for (int j = 1; j < vn; j++) if (sc[j] > sc[at] || (sc[j] == sc[at] && dv->list[j] < dv->list[at])) at = j;
+            *pick = dv->list[at]; *pick_p = q38_draft_p(sc, vn, at);
+            ch->drafts++; ch->list_drafts++;
+        } else if (last && logit) { memcpy(logit, vkc_ptr(ch->outd), (size_t)V * sizeof(float)); ch->drafts++; }
         ch->mtp_rows += (unsigned long long)n;
     }
     vkc_gemm_rows(-1);
     free(emb);
     vkc_device(was);
-    return 1;
+    return voc ? 2 : 1;
 lost:   /* a frame failed: the device is gone; the CPU takes over, the head too */
     vkc_gemm_rows(-1);
     free(emb);
@@ -2410,8 +2431,8 @@ static void q38c_report(Model *m) {
         int was = vkc_device(d);
         VkcStats st; vkc_stats(&st);
         char dl[176] = "";
-        if (ch->mtp_rows) snprintf(dl, sizeof dl, ", %llu MTP head rows (%llu of a prompt's, K and V only) and %llu drafts' logits here",
-                                   ch->mtp_rows, ch->mtp_kv_only, ch->drafts);
+        if (ch->mtp_rows) snprintf(dl, sizeof dl, ", %llu MTP head rows (%llu of a prompt's, K and V only) and %llu drafts' logits here (%llu over the draft list)",
+                                   ch->mtp_rows, ch->mtp_kv_only, ch->drafts, ch->list_drafts);
         else if (ch->drafts) snprintf(dl, sizeof dl, ", %llu MTP drafts' logits here", ch->drafts);
         fprintf(stderr, "[VK] %s chain: %llu forwards, %llu frames (%llu ops, %llu matmuls, %llu tiled GEMM), "
                         "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %llu layer steps with "
