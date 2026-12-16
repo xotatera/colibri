@@ -387,6 +387,7 @@ int vkc_reserve(VkcBuf **b, size_t bytes, int kind) {
     const int was_open = KC.cur >= 0;
     if (*b) { want = (*b)->bytes + (*b)->bytes / 2; if (want < bytes) want = bytes; vkc_free(*b); }
     *b = vkc_buf(want, kind);
+    if (!*b && want > bytes) *b = vkc_buf(bytes, kind);   /* no room for the half more: what was asked */
     if (was_open && KC.cur < 0 && !KC.lost && !vkc_begin()) return 0;
     return *b != NULL;
 }
@@ -1047,6 +1048,19 @@ int vkc_chain_retry(const char *engine) {
     coli_event("[VK] %s chain: back on the device after its stop (%d so far); the state goes up from the host's", engine, g_chain_soft);
     return 1;
 }
+static int chain_soft_stop(void) {   /* the requests until the next try: 1, then 2, 4, ... 64 */
+    g_chain_soft++;
+    return g_chain_wait = 1 << (g_chain_soft - 1 < 6 ? g_chain_soft - 1 : 6);
+}
+/* A step's memory was refused before any frame was built: the device is whole, the chain off until a later request
+ * (vkc_chain_retry), as after a frame refused for want of memory. */
+void vkc_chain_refused(const char *engine, const char *what, int pos, int rows) {
+    const int wait = chain_soft_stop();
+    coli_event("[VK] %s chain: %s refused at position %d (%d rows; %s, %.1f MiB); the per-matrix path, the chain again in "
+               "%d request%s", engine, what, pos, rows, g_kc_ref.n ? g_kc_ref.what : "no buffer named",
+               g_kc_ref.n ? g_kc_ref.bytes / 1048576.0 : 0.0, wait, wait == 1 ? "" : "s");
+    g_kc_ref.n = 0;
+}
 void vkc_frame_failed(const char *engine, int pos, int rows) {
     /* either device: a chain split over two (COLI_VK_CHAIN_LAYERS2) reaches its lost: path back on the primary, the
      * second one the device that went */
@@ -1055,8 +1069,7 @@ void vkc_frame_failed(const char *engine, int pos, int rows) {
         coli_event("[VK] %s chain: the device is lost at position %d (%d rows); the CPU runs from here on", engine, pos, rows);
         return;
     }
-    g_chain_soft++;
-    g_chain_wait = 1 << (g_chain_soft - 1 < 6 ? g_chain_soft - 1 : 6);   /* the next request, then 2, 4, ... 64 later */
+    chain_soft_stop();
     if (g_kc_ref.n)
         coli_event("[VK] %s chain: a frame failed at position %d (%d rows) without a device error: %s of %.1f MiB was refused; "
                    "the chain off, the device stays (the per-matrix path and the expert tier), the chain again in %d request%s",

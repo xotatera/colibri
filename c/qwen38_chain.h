@@ -54,6 +54,7 @@
  * runs here too (q38c_mtp_rows): its input, its attention over its own K/V mirror (the
  * split's last attention ordinal), its mixer and the lm_head on the device, its routed
  * experts the host's step; anywhere else it runs on the CPU. */
+#include "coli_event_log.h"   /* a refused scratch, a chain that stops: in colibri-logs/gpu.log too */
 #include "coli_kv_plan.h"   /* COLI_KV_PLAN: the places at the whole context, planned at the tier */
 #include "vk_chain.h"
 #include "vk_kvsplit.h"
@@ -66,6 +67,7 @@
 
 typedef struct {
     int ok, failed, rows, cap;
+    int rows_fit;                     /* the most rows a chunk gets once the device refused more (q38c_scratch_fit); 0: not refused */
     int lo, d;                        /* its layers start at lo, on device d (vkc_device) */
     int nl, head;                     /* the layers on the device (lo..lo+nl-1 of c.layers) and whether the final
                                        * mixer and lm_head are there too; a partial chain hands the rest to the CPU */
@@ -228,6 +230,12 @@ static int q38c_kvh_want(void) {
     if (on < 0) { const char *e = getenv("COLI_VK_KV16"); on = !(e && *e == '0'); }
     return on && q38_kv16() && vkc_kvh_ready();
 }
+/* one row's copies of the DeltaNet states and conv rings, every layer's (q38c_spec_slots) */
+static size_t q38c_spec_slot_bytes(const Cfg *c) {
+    int dn = 0;
+    for (int i = 0; i < c->layers; i++) dn += !c->is_attn[i];
+    return (size_t)dn * ((size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim + (size_t)c->dn_conv_dim * (c->dn_convk - 1)) * sizeof(float);
+}
 /* What the chain allocates at its first forward, after the tier has filled the device:
  * the KV mirror whole at the context's capacity (at most a quarter of the device's free
  * memory, past which vkc_kv_plan splits it anyway) and a prompt chunk of 512 rows. The
@@ -277,7 +285,7 @@ static size_t q38c_late_bytes(Model *m, int ctx, size_t others) {
         g_q38c_kv_grows = 1;
     }
     if (kv > q) kv = q;
-    return kv + step;
+    return kv + step + (m->mtp ? q38c_spec_slot_bytes(c) : 0);   /* two drafts a verify: its second copy (q38c_spec_slots) */
 }
 /* Plan and allocate the KV mirror before sizing a prompt chunk. */
 static int q38c_mirror_for(Q38Chain *ch, Model *m, int need) {
@@ -349,23 +357,60 @@ static int q38c_mirror_for(Q38Chain *ch, Model *m, int need) {
 /* the mirrors for the host's whole capacity where they do not grow (several conversations' places) */
 static int q38c_mirror(Q38Chain *ch, Model *m) { return q38c_mirror_for(ch, m, m->kv_cap); }
 
+/* ch->rows and the host's two buffers follow only when everything for `rows` is there: a refusal that left
+ * ch->rows at the rows asked for made the next step skip the host buffers' growth and write past their end. */
 static int q38c_scratch(Q38Chain *ch, Model *m, int rows) {
     Cfg *c = &m->c; int H = c->hidden;
     int Ep = c->ngram_heads * c->ngram_head_dim; if (Ep < 1) Ep = 1;
-    size_t r = (size_t)rows;
-    int need_rows = ch->rows < rows;
-    if (need_rows) ch->rows = rows;   /* kvd's stride follows */
-    if (!q38c_bufs(ch, m, rows)) return 0;
-    if (need_rows) {
+    const size_t r = (size_t)rows;
+    const int was = ch->rows;
+    if (was < rows) {
         float *hr = realloc(ch->host_routed, r * H * sizeof(float)), *he;
         if (!hr) return 0;
         ch->host_routed = hr;
         he = realloc(ch->host_emb, r * Ep * sizeof(float));
         if (!he) return 0;
         ch->host_emb = he;
+        ch->rows = rows;   /* kvd's stride follows */
     }
-    if (ch->ks.on && !vkc_kv_parts(&ch->ks, r * c->q_heads * (c->head_dim + 2))) return 0;
-    return 1;
+    if (q38c_bufs(ch, m, rows) && (!ch->ks.on || vkc_kv_parts(&ch->ks, r * c->q_heads * (c->head_dim + 2)))) return 1;
+    ch->rows = was;
+    return 0;
+}
+/* The rows a prompt chunk's scratch is counted at when the tier sizes itself (q38c_late_bytes). */
+#define Q38C_STEP_ROWS 512
+/* The scratch for a step of `rows` rows where a chunk takes at most `chunk`: the rows it is there for, fewer than
+ * asked when the device has no more, 0 when it has none for one.
+ *   - The first step reserves the whole chunk the tier left room for, whatever its own rows. Reserved at a first
+ *     prompt's 409 rows, the buffers were given back and asked for again at half as much more when the next prompt
+ *     had 512, after the experts' staging had taken that room: refused, and every step until the process ended ran
+ *     on the per-matrix path (Qwen4-35B-A3B Q4_K_XL on 16 GB, the refusal forced: 24 to 28 tok/s, 51 to 67 with it).
+ *   - Refused, the room comes from the tier's coldest blocks (vkt_give_back), then from a chunk of half the rows.
+ * Between two steps only: no frame is open and no batch of the tier's is in flight. */
+static int q38c_scratch_fit(Q38Chain *ch, Model *m, int rows, int chunk) {
+    if (!ch->rows) {
+        const int first = chunk < Q38C_STEP_ROWS ? chunk : Q38C_STEP_ROWS;
+        if (first > rows && q38c_scratch(ch, m, first)) return rows;
+    }
+    const size_t per_row = ch->rows < rows ? q38c_prompt_row_bytes(m, m->kv_cap) : 0;
+    for (int r = rows; r > 0; r /= 2) {
+        if (q38c_scratch(ch, m, r)) {
+            if (r < rows) {
+                ch->rows_fit = r;
+                coli_event("[VK] %s chain: device memory for %d rows refused; chunks of %d from here on", q38c_name(ch), rows, r);
+            }
+            return r;
+        }
+        if (ch->d) continue;   /* the tier gives back the primary device's blocks */
+        const size_t want = (size_t)r * per_row + ((size_t)64 << 20), av = vkc_dev_avail();
+        const size_t took = vkt_give_back(av < want ? want - av : (size_t)64 << 20);
+        if (took && q38c_scratch(ch, m, r)) {
+            coli_event("[VK] %s chain: %.1f MiB of the expert tier given to the scratch of %d rows", q38c_name(ch), took / 1048576.0, r);
+            if (r < rows) ch->rows_fit = r;
+            return r;
+        }
+    }
+    return 0;
 }
 
 /* ---- the layers on the device: a prefix of N (docs/vulkan.md, "A partial chain") -------
@@ -2001,15 +2046,22 @@ static int q38c_forward_seg(Model *m, Q38Chain *ch, const int *ids, int S, int p
     int mirror_ok = mx || q38c_mirror_for(ch, m, pos_base + S);
     int CH = mirror_ok ? q38c_chunk_rows(ch, m) : 1, rows = S < CH ? S : CH;
     if (ch->ks.on && rows > ch->ks.chunk) rows = ch->ks.chunk;   /* a step's rows fit the split's window */
-    if (m->snap_rows > 1 && !q38c_spec_slots(ch, m, m->snap_rows)) {
+    if (ch->rows_fit && rows > ch->rows_fit) rows = ch->rows_fit;
+    if (m->snap_rows > 1 && !q38c_spec_slots(ch, m, m->snap_rows) &&
+        !(!ch->d && vkt_give_back(q38c_spec_slot_bytes(c) * (size_t)m->snap_rows) && q38c_spec_slots(ch, m, m->snap_rows))) {
         fprintf(stderr, "[VK] qwen38 chain: device memory for a verify's %d copies refused; this verify on the CPU\n",
                 m->snap_rows);
         return 0;
     }
-    if (!mirror_ok || !q38c_scratch(ch, m, rows) || (want_streams && !q38c_res(&ch->hypd, (size_t)rows * W, VKC_DOWN)) ||
+    const int asked = rows;
+    if (!mirror_ok || !(rows = q38c_scratch_fit(ch, m, rows, ch->ks.on && CH > ch->ks.chunk ? ch->ks.chunk : CH)) || (want_streams && !q38c_res(&ch->hypd, (size_t)rows * W, VKC_DOWN)) ||
         (ch->head && nlogits > 2 && !q38c_res(&ch->outd, (size_t)nlogits * V, VKC_DOWN)) ||
         (mixed_h && !q38c_res(&ch->find, (size_t)rows * H, VKC_DOWN))) {
-        fprintf(stderr, "[VK] qwen38 chain: device memory for %d rows refused; per-matrix path\n", rows);
+        /* nothing of this step ran: the state is read back by the caller's host step (q38c_cpu_step), and the chain
+         * comes back at a later request (q38c_retry) */
+        if (g_vk_chain) g_q38c_mode = g_vk_chain;
+        vkc_chain_refused(q38c_name(ch), mirror_ok ? "a step's scratch" : "the K/V mirrors", pos_base, asked);
+        g_vk_chain = 0;
         ch->failed = 1;
         return 0;
     }

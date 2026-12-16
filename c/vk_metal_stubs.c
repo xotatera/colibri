@@ -43,6 +43,7 @@ int vkc_ev_ready(void) { return 0; }
 int vkc_ev_signal(uint64_t g) { return 0; }
 int vkc_ev_wait(uint64_t g) { return 0; }
 int vkc_fetch(VkcBuf *reg, int first, int n, uint32_t max_words, VkcBuf *dst) { return 0; }
+void vkc_chain_refused(const char *engine, const char *what, int pos, int rows) {}
 void vkc_frame_failed(const char *engine, int pos, int rows) {}
 int vkc_hybrid_host_signal(uint64_t h) { return 0; }
 int vkc_hybrid_host_wait(uint64_t g) { return 0; }
