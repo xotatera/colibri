@@ -716,6 +716,9 @@ static struct {
      * (measured: decode attention 7.8s at 7.6 GB resident -> 17.8s at 15.2 GB).
      * VK_EXT_memory_budget lets the tier fill stop at a reserve instead of guessing. */
     int has_prio, has_budget, has_hostmem;
+    /* vkGetMemoryHostPointerPropertiesEXT of this device (host_ptr_props). Here, not in a function's static: the
+     * pointer goes with the device, and a second coli_vk_init called the first one's (the driver unloaded: a crash). */
+    PFN_vkVoidFunction host_props;
     /* VK_KHR_shader_integer_dot_product on (COLI_VK_IDOT=0 leaves it off): 1, 2 with the
      * packed 4 x 8 signed dot accelerated (coli_vk_idot) */
     int has_idot;
@@ -2494,17 +2497,22 @@ static int pool_import_on(void) {
     if (on < 0) { const char *e = getenv("COLI_VK_HOST_POOL_IMPORT"); on = !(e && *e == '0'); }
     return on && G.has_hostmem;
 }
+#ifdef VK_EXT_external_memory_host
+static PFN_vkGetMemoryHostPointerPropertiesEXT host_ptr_props(void) {
+    if (!G.host_props) G.host_props = vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
+    return (PFN_vkGetMemoryHostPointerPropertiesEXT)G.host_props;
+}
+#endif
 static int pool_import(VkWPool *P, VkBlk *bk, uint64_t cap, const VkMemoryAllocateFlagsInfo *afl) {
 #ifdef VK_EXT_external_memory_host
     if (!P->host || P->dev || !pool_import_on()) return 0;
     static size_t al;
-    static PFN_vkGetMemoryHostPointerPropertiesEXT gp;
+    const PFN_vkGetMemoryHostPointerPropertiesEXT gp = host_ptr_props();
     if (!al) {
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp};
         vkGetPhysicalDeviceProperties2(G.phys, &p2);
         al = hp.minImportedHostPointerAlignment ? (size_t)hp.minImportedHostPointerAlignment : 4096;
-        gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
     }
     if (!gp || cap % al) return 0;
     void *host = pool_host_alloc(al, (size_t)cap);
@@ -2857,8 +2865,7 @@ int coli_vk_host_buffer(const void *ptr, size_t bytes, void **buf_out, void **me
     uintptr_t p = (uintptr_t)ptr, base = p / al * al, end = (p + bytes + al - 1) / al * al;
     size_t sz = end - base;
     if (sz > G.ssbo_range) return 0;
-    static PFN_vkGetMemoryHostPointerPropertiesEXT gp;
-    if (!gp) gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
+    const PFN_vkGetMemoryHostPointerPropertiesEXT gp = host_ptr_props();
     VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (!gp || gp(G.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)base, &mp) != VK_SUCCESS ||
         !mp.memoryTypeBits) return 0;
@@ -2904,8 +2911,7 @@ int coli_vk_tensor_import(ColiVkTensor **tensor, const void *weights, size_t all
     if (rb != (size_t)rowwords(fmt, I) * 4) return 0;          /* rows the shaders would read padded */
     size_t wbytes = rb * (size_t)O, sz = (wbytes + al - 1) / al * al;
     if ((uintptr_t)weights % al || sz > alloc_bytes || wbytes > G.ssbo_range) return 0;
-    static PFN_vkGetMemoryHostPointerPropertiesEXT gp;
-    if (!gp) gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
+    const PFN_vkGetMemoryHostPointerPropertiesEXT gp = host_ptr_props();
     VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (!gp || gp(G.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, weights, &mp) != VK_SUCCESS ||
         !mp.memoryTypeBits) return 0;
