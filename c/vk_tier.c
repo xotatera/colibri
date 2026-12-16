@@ -83,8 +83,9 @@ typedef struct {
 typedef struct { int layer, eid, dev; uint8_t *buf; ColiVkExpert *src; ColiVkExpert *dst; int victim1;
                  VktExpertSrc rs; void (*rel)(void *); void *relc; } VQ;
 /* hg, hu, hd: vkt_put's copy in the host pool beside a device's (T.full); down: a victim's copy landed in dx
- * (T.ppart); victim1: the promotion's victim, + 1 */
-typedef struct { int layer, eid, ok, copy_failed; ColiVkTensor *g, *u, *d, *hg, *hu, *hd; int down; ColiVkExpert *dx; int victim1; } VDone;
+ * (T.ppart); victim1: the promotion's victim, + 1; to_pool: planned on the device, which refused it, and put in the
+ * host pool (vkt_put) */
+typedef struct { int layer, eid, ok, copy_failed; ColiVkTensor *g, *u, *d, *hg, *hu, *hd; int down; ColiVkExpert *dx; int victim1, to_pool; } VDone;
 /* streaming: a staging slot (an expert's three tensors on the device, filled again for
  * every expert it carries) and a sub-batch in flight */
 enum { SS_FREE = 0, SS_FILLED, SS_BUSY };
@@ -470,7 +471,7 @@ size_t vkt_expert_bytes(int H, int F, VktFmt gu, VktFmt dn) {
 
 /* ---- the uploader -------------------------------------------------------------- */
 static void push_done(int layer, int eid, int ok, int copy_failed, ColiVkTensor *t[3], ColiVkTensor *h[3]);
-static void push_done_v(int layer, int eid, int ok, int copy_failed, ColiVkTensor *t[3], ColiVkTensor *h[3], int victim1);
+static void push_done_at(int layer, int eid, int ok, int copy_failed, ColiVkTensor *t[3], ColiVkTensor *h[3], int victim1, int to_pool);
 /* A promotion (promote): the expert's host pool copy to new device tensors, by the device's
  * copy engine. Refused for room, it waits for the victim's free as an upload does. */
 static void promote_copy(const VQ *e) {
@@ -500,12 +501,12 @@ static void promote_copy(const VQ *e) {
         for (int k = 0; k < 3; k++) { coli_vk_tensor_free(t[k]); t[k] = NULL; }
         ok = 0; copy_failed = 1;
     }
-    push_done_v(e->layer, e->eid, ok, copy_failed, t, NULL, e->victim1);
+    push_done_at(e->layer, e->eid, ok, copy_failed, t, NULL, e->victim1, 0);
 }
 static void push_done(int layer, int eid, int ok, int copy_failed, ColiVkTensor *t[3], ColiVkTensor *h[3]) {
-    push_done_v(layer, eid, ok, copy_failed, t, h, 0);
+    push_done_at(layer, eid, ok, copy_failed, t, h, 0, 0);
 }
-static void push_done_v(int layer, int eid, int ok, int copy_failed, ColiVkTensor *t[3], ColiVkTensor *h[3], int victim1) {
+static void push_done_at(int layer, int eid, int ok, int copy_failed, ColiVkTensor *t[3], ColiVkTensor *h[3], int victim1, int to_pool) {
     pthread_mutex_lock(&T.mx);
     if (T.ndone == T.cdone) {
         int nc = T.cdone ? 2 * T.cdone : 64;
@@ -519,7 +520,7 @@ static void push_done_v(int layer, int eid, int ok, int copy_failed, ColiVkTenso
         T.done = n; T.cdone = nc;
     }
     T.done[T.ndone++] = (VDone){layer, eid, ok, copy_failed, t[0], t[1], t[2], h ? h[0] : NULL, h ? h[1] : NULL, h ? h[2] : NULL,
-                                0, NULL, victim1};
+                                0, NULL, victim1, to_pool};
     T.busy = 0; pthread_cond_broadcast(&T.cv_done);
     pthread_mutex_unlock(&T.mx);
 }
@@ -550,7 +551,7 @@ static void *uploader(void *arg) {
                 VDone *n = realloc(T.done, (size_t)nc * sizeof(*n));
                 if (n) { T.done = n; T.cdone = nc; }
             }
-            if (T.ndone < T.cdone) T.done[T.ndone++] = (VDone){e.layer, e.eid, ok, !ok, NULL, NULL, NULL, NULL, NULL, NULL, 1, e.dst, 0};
+            if (T.ndone < T.cdone) T.done[T.ndone++] = (VDone){e.layer, e.eid, ok, !ok, NULL, NULL, NULL, NULL, NULL, NULL, 1, e.dst, 0, 0};
             T.busy = 0; pthread_cond_broadcast(&T.cv_done);
             pthread_mutex_unlock(&T.mx);
             continue;
@@ -742,6 +743,14 @@ static void quiesce(void) {
             continue;
         }
         T.queued--; if (kd) T.xque--; else T.dque[pl]--;
+        if (d[i].to_pool) {   /* the device holds fewer than the plan said: its budget ends here, as after a refusal */
+            T.f_pool++; T.failed++;
+            if (T.dmax[0] > T.dres[0] + T.dque[0]) {
+                T.max_resident -= T.dmax[0] - (T.dres[0] + T.dque[0]);
+                T.dmax[0] = T.dres[0] + T.dque[0];
+            }
+            set_place(v, 2); pl = 2;
+        }
         /* an upload to a second device that has stopped meanwhile (d2_stop) is dropped */
         ColiVkExpert *e = d[i].ok && (dv == 0 || T.d2) ? coli_vk_xb_expert(d[i].g, d[i].u, d[i].d) : NULL;
         /* T.full: a device's expert with its copy in the host pool (vkt_put); one put in the pool is its own copy */
@@ -1217,9 +1226,20 @@ int vkt_put(int layer, int eid, const VktExpertSrc *src) {
     /* T.full: the device's experts keep a copy in the host pool too (promote); without one an
      * expert stays where it is put */
     ColiVkTensor *h[3] = {NULL, NULL, NULL};
-    if (ok && T.full && dev == 0 && !kind_of(layer) &&
-        upload(2, layer, src->g, src->u, src->d, src->gs, src->us, src->ds, h) <= 0) h[0] = h[1] = h[2] = NULL;
-    push_done(layer, eid, ok, r < 0, t, h);
+    int to_pool = 0;
+    if (T.full && dev == 0 && !kind_of(layer) && (ok || r == 0)) {
+        const int hr = upload(2, layer, src->g, src->u, src->d, src->gs, src->us, src->ds, h);
+        if (hr <= 0) h[0] = h[1] = h[2] = NULL;
+        else if (!ok) {
+            /* The device refused what the plan gave it: the pool, which has room for every expert, takes it. Dropped,
+             * it was in neither, and a layer short of one expert runs none of them in the dense chain's frame:
+             * Qwen4-35B-A3B Q4_K_XL on 16 GB, 211 of 10240 refused, every layer on the host's step, 55 to 80 tok/s
+             * where the smaller pool of a machine with less free RAM gave 105 to 120. */
+            for (int k = 0; k < 3; k++) { t[k] = h[k]; h[k] = NULL; }
+            to_pool = ok = 1;
+        }
+    }
+    push_done_at(layer, eid, ok, r < 0, t, h, 0, to_pool);
     if (ok) __atomic_add_fetch(&T.warm, 1, __ATOMIC_RELAXED);
     return ok;
 }
