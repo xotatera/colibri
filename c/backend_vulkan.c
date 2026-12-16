@@ -497,13 +497,15 @@ static size_t vk_device_memory_bytes(VkPhysicalDevice phys, int k) {
 size_t coli_vk_device_cap(void) { return (size_t)g_mem.cap[0]; }
 size_t coli_vk_device_used(void) { return (size_t)__atomic_load_n(&g_mem.used[0], __ATOMIC_RELAXED); }
 /* Under a cap the pools' blocks: about 4096 fill COLI_VK_DEVICE_CAP_MB, so their granularity does not
- * decide what fits; the mapped window takes the largest power of two 16 of which fit, so that it is
+ * decide what fits; from 4 GiB (a card's size, not a fixture's) 64 to 128 do, as 4096 of 4 MiB each held one or two
+ * of Qwen4-35B-A3B's 2 MiB experts (15000 MiB: 3903 of the 4307 the card holds in 256 MiB blocks); the mapped window takes the largest power of two 16 of which fit, so that it is
  * filled in a few dozen allocations (a driver may allow 4096 in all: NVIDIA's on Windows). */
 static size_t vk_cap_block(int k, size_t def) {
     const uint64_t c = g_mem.cap[k];
     if (!c) return def;
     size_t b = (size_t)64 << 10;
     if (g_mem.win[k] && g_mem.win[k] == c) while ((uint64_t)b * 32 <= c) b <<= 1;
+    else if (c >= (uint64_t)4 << 30) while ((uint64_t)b * 128 <= c) b <<= 1;
     else while ((uint64_t)b < c / 4096) b <<= 1;
     return b < def ? b : def;
 }
