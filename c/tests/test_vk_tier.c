@@ -1543,6 +1543,52 @@ static void promote_case(void) {
     model_free();
 }
 
+/* A host pool with room for every expert, and a device that holds fewer than the plan said (its pool's limit lowered
+ * after it): the experts it refuses stay in the host pool, so every layer's table is whole and the dense chain's frames
+ * run its experts. Dropped from both, one expert of a layer sends that layer to the host's step for good. */
+static void refused_to_pool_case(void) {
+    VktFmt f = {VKT_SRC_I8_ROW, 0};
+    model_make(f, f); g_act = VKT_ACT_SWIGLU; g_limit = 0;
+    const size_t eb = vkt_expert_bytes(H, F, f, f);
+    char gb[64]; snprintf(gb, sizeof gb, "%.12f", (L * E + 0.5) * (double)eb / 1073741824.0);
+    setenv("COLI_VK_TIER_SYNC", "1", 1); setenv("COLI_VK_TIER_HOST", "1", 1); setenv("COLI_VK_TIER_HOST_GB", gb, 1);
+    set_budget(4, f, f);
+    uint32_t hist[L][E], *rows[L];
+    for (int l = 0; l < L; l++) { rows[l] = hist[l]; for (int e = 0; e < E; e++) hist[l][e] = e < 2 ? 100 : 1; }
+    VktConfig vc = cfg_of(f, f, VKT_ACT_SWIGLU, 0);
+    int on = vkt_init(&vc, rows);
+    CHECK(on, "refused to the pool: the tier did not start");
+    if (on) {
+        int pl[L * E], pe[L * E], n = vkt_plan(pl, pe, L * E);
+        coli_vk_tier_pool_limit(2 * eb + 4096);
+        for (int i = 0; i < n; i++) { VktExpertSrc src = src_of(&ex[pl[i]][pe[i]]); vkt_put(pl[i], pe[i], &src); }
+        vkt_put_done();
+        uint32_t tab[E * COLI_VK_XB_ENTRY]; uint8_t host[E];
+        int ondev = 0, inpool = 0;
+        for (int l = 0; l < L; l++) {
+            int r = vkt_dev_table(l, tab), h = vkt_dev_host(l, host);
+            CHECK(r == E, "refused to the pool: layer %d's table has %d of %d experts", l, r, E);
+            inpool += h; ondev += r - h;
+        }
+        Books bk = {0, 0}; double worst = 0; int idx[8 * K]; float w[8 * K];
+        for (int t = 0; t < 20; t++)
+            for (int l = 0; l < L; l++) { route(4, t % 2 ? 5 : 0, 5, idx, w); double r = step(l, 4, idx, w, &bk); if (!(r <= worst)) worst = r; }
+        char line[4096]; report_line(line, sizeof line);
+        unsigned long long failed = after(line, "failed ");
+        printf("  refused to the pool: %d experts on the device and %d in the pool of %d, %llu refused; the device took %llu "
+               "of %llu routed (relative error %.2e)\n", ondev, inpool, L * E, failed, bk.dev, bk.routed, worst);
+        CHECK(failed > 0 && ondev > 0 && ondev < 4, "refused to the pool: %d experts on the device, %llu refused: nothing tested", ondev, failed);
+        CHECK(bk.dev == bk.routed, "refused to the pool: the device took %llu of %llu", bk.dev, bk.routed);
+        CHECK(worst < 2e-3, "refused to the pool: relative error %.3g", worst);
+        vkt_shutdown();
+        ColiVkPoolStats ph; coli_vk_pool_stats(5, &ph);
+        CHECK(ph.live == 0, "refused to the pool: %d host pool ranges still live after the shutdown", ph.live);
+    }
+    unsetenv("COLI_VK_TIER_HOST_GB"); unsetenv("COLI_VK_TIER_SYNC");
+    setenv("COLI_VK_TIER_HOST", "0", 1);
+    model_free();
+}
+
 /* A host pool short of every expert with partial promotions (COLI_VK_TIER_PROMOTE_PARTIAL=4), on a
  * device with staged uploads: batch steps on experts 5..9 move 5 and 6 up from the pool, and the device
  * residents they displace go down into the pool places they left by the copy engine
@@ -1962,6 +2008,7 @@ int main(int argc, char **argv) {
     printf("layers:\n"); layers();
     printf("rooms:\n"); rooms();
     printf("promote:\n"); promote_case();
+    printf("refused to the pool:\n"); refused_to_pool_case();
     printf("hybrid:\n");
     hybrid_case((VktFmt){(VktSrc)(VKT_SRC_GGML + GQ_Q4_K), 0}, (VktFmt){(VktSrc)(VKT_SRC_GGML + GQ_Q6_K), 0}, "Q4_K/Q6_K");
     hybrid_case((VktFmt){VKT_SRC_I4U_PAIRS_GS, 64}, (VktFmt){VKT_SRC_I4U_PAIRS_GS, 64}, "int4-g64");

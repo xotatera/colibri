@@ -297,7 +297,7 @@ static int t_forward_features(int mode, float *features) {
     ch->dm_read=1;
     ch->dm_epoch=qt_chain_epoch();
     int rows=mode==2 ? N/2 : N;
-    int ok=q38cc_mirror(ch,&m) && q38cc_scratch(ch,&m,rows) && q38cc_dm_begin(ch,&m,rows);
+    int ok=q38cc_mirror(ch,&m,m.kv_cap) && q38cc_scratch(ch,&m,rows) && q38cc_dm_begin(ch,&m,rows);
     DfDrafter *d=&g_q38_df;
     d->on=1; d->D=H; d->nt=TAPS; d->tl[0]=0; d->tl[1]=2; d->next_layer_mix=1;
     d->rows=N; d->cap=m.kv_cap; d->feat=fcc_buf(N*TAPS*H*sizeof(float),CC_DEV);
@@ -421,7 +421,8 @@ static void plan_table(void) {
     /* the formula against the card: 4.10 GiB at the defaults and 32768 positions on the RTX 3070, a build that kept
      * the DeltaNet state twice and 5 copies of a verify's (3.76 here, without the model's own matrices). The state
      * counts once now and the copies are what the drafter asks (q38cc_max_snaps): the MTP head's 3 drafts at the
-     * defaults, 3.56 GiB; all Q38_SPEC_SNAPS for a DFlash drafter, 67 MiB a copy (30 DeltaNet layers and a sixteenth) more.
+     * defaults, 3.56 GiB, and 47 MiB of the backend's f16 copies of a long prompt's group (its rows and hidden rows in the
+     * arena's loan): 3.62; all Q38_SPEC_SNAPS for a DFlash drafter, 67 MiB a copy (30 DeltaNet layers and a sixteenth) more.
      * 0.65 MiB a row (the model's own matrices are not in this model, a few MiB there) */
     { Q38CCPlan a = dflt, b = dflt; b.rows = 1024;
       char *df0 = getenv("COLI_DFLASH"), *dr0 = getenv("Q38_MTP_DRAFTS");
@@ -429,7 +430,7 @@ static void plan_table(void) {
       unsetenv("COLI_DFLASH"); unsetenv("Q38_MTP_DRAFTS");
       const double snap = 30.0 * ((double)c->dn_vheads * c->dn_kdim * c->dn_vdim + (double)c->dn_conv_dim * (c->dn_convk - 1)) * 4 * 17 / 16 / GiB;   /* the reserve's sixteenth more */
       const double full = (double)q38cc_reserve_plan(m, &a) / GiB, row = ((double)q38cc_reserve_plan(m, &a) - (double)q38cc_reserve_plan(m, &b)) / 1024 / 1048576;
-      tk(q38cc_max_snaps(m, 1) == 3 && full > 3.50 && full < 3.62, "the defaults at 32768 positions ask 3.56 GiB: the state once and the MTP head's 3 copies");
+      tk(q38cc_max_snaps(m, 1) == 3 && full > 3.58 && full < 3.67, "the defaults at 32768 positions ask 3.62 GiB: the state once, the MTP head's 3 copies, a group's f16 copies");
       setenv("COLI_DFLASH", "dflash2", 1);
       const double dfl = (double)q38cc_reserve_plan(m, &a) / GiB;
       tk(fabs(dfl - full - (Q38_SPEC_SNAPS - 3) * snap) < 0.01, "a DFlash drafter asks every copy, 67 MiB each more than the head's 3");
@@ -442,15 +443,23 @@ static void plan_table(void) {
       Q38CCPlan l = dflt; l.lm = 2048;
       tk(q38cc_reserve_plan(m, &l) < q38cc_reserve_plan(m, &a), "a shorter segment asks for less"); }
 
-    int bad_fit = 0, bad_mono = 0, bad_order = 0, bad_keep = 0, bad_same = 0, none = 0, plans = 0;
+    /* the steps before the last two (the staging, the mirrors' first capacity): what they give up is kept here */
+    const int K0 = Q38CC_KEEP_STAGE | Q38CC_KEEP_KV;
+    int bad_fit = 0, bad_mono = 0, bad_order = 0, bad_keep = 0, bad_same = 0, none = 0, plans = 0, last = 0, bad_last = 0;
     for (int ctx = 8192; ctx <= 1048576; ctx *= 2) {
         Q38CCPlan base = dflt; base.ctx = ctx;
         const size_t asked = q38cc_reserve_plan(m, &base);
         int prev = -1;
         for (size_t room = 22 * GiB; room >= GiB; room -= GiB / 4) {          /* less and less room */
             Q38CCPlan p; int step = -1;
-            const size_t rb = q38cc_plan_fit(m, &base, 0, room, &p, &step);
-            if (!rb) { none++; prev = 1 << 30; continue; }
+            const size_t rb = q38cc_plan_fit(m, &base, K0, room, &p, &step);
+            if (!rb) {   /* then the last two steps: the staging and the mirrors' start lowered, nothing else changed */
+                none++; prev = 1 << 30;
+                Q38CCPlan q; int qs;
+                const size_t rq = q38cc_plan_fit(m, &base, 0, room, &q, &qs);
+                if (rq) { last++; if (rq > room || q.ctx > ctx || q.stage > base.stage || (q.ctx == ctx && q.stage == base.stage)) bad_last++; }
+                continue;
+            }
             plans++;
             if (rb > room || rb != q38cc_reserve_plan(m, &p)) bad_fit++;
             if (step < prev) bad_mono++;                                       /* less room, an earlier step */
@@ -464,14 +473,15 @@ static void plan_table(void) {
             if (p.ctx != ctx || p.stage != base.stage || p.kvh != base.kvh) bad_keep++;
             /* what the user set */
             Q38CCPlan k; int ks;
-            if (q38cc_plan_fit(m, &base, Q38CC_KEEP_ROWS, room, &k, &ks) && k.rows != base.rows) bad_keep++;
-            if (q38cc_plan_fit(m, &base, Q38CC_KEEP_LM, room, &k, &ks) && k.lm != base.lm) bad_keep++;
-            if (q38cc_plan_fit(m, &base, Q38CC_KEEP_HEAD, room, &k, &ks) && !k.head) bad_keep++;
-            if (q38cc_plan_fit(m, &base, Q38CC_KEEP_ROWS | Q38CC_KEEP_LM | Q38CC_KEEP_HEAD, room, &k, &ks) && asked > room) bad_keep++;
+            if (q38cc_plan_fit(m, &base, K0 | Q38CC_KEEP_ROWS, room, &k, &ks) && k.rows != base.rows) bad_keep++;
+            if (q38cc_plan_fit(m, &base, K0 | Q38CC_KEEP_LM, room, &k, &ks) && k.lm != base.lm) bad_keep++;
+            if (q38cc_plan_fit(m, &base, K0 | Q38CC_KEEP_HEAD, room, &k, &ks) && !k.head) bad_keep++;
+            if (q38cc_plan_fit(m, &base, K0 | Q38CC_KEEP_ROWS | Q38CC_KEEP_LM | Q38CC_KEEP_HEAD, room, &k, &ks) && asked > room) bad_keep++;
         }
     }
-    printf("  %d plans, %d rooms with none\n", plans, none);
+    printf("  %d plans, %d rooms with none, %d of them a plan with the staging or the mirrors' start lowered\n", plans, none, last);
     tk(plans > 200 && none > 0, "the table has rooms that fit a plan and rooms that fit none");
+    tk(last > 0 && !bad_last, "where none fits, the staging or the mirrors' first capacity lowered, within the room");
     tk(!bad_fit, "a plan's reserve is within the room, and is the reserve of that plan");
     tk(!bad_mono, "less room never gives an earlier step");
     tk(!bad_same, "room for what was asked leaves the plan as it is");
@@ -503,7 +513,9 @@ static void plan_table(void) {
            "a byte short of 256 rows and a 256-row segment: the head off, and the largest rows and segment that fit without it"); }
       tk(!q38cc_plan_fit(m, &base, Q38CC_KEEP_ROWS, room, &p, &step) || p.rows == 2048,
          "COLI_CUDA_CHAIN_ROWS set: its rows or no plan");
-      tk(!q38cc_plan_fit(m, &base, 0, GiB, &p, &step), "65536 positions into 1 GiB: no plan"); }
+      tk(!q38cc_plan_fit(m, &base, K0, GiB, &p, &step), "65536 positions into 1 GiB, the staging and the mirrors' start kept: no plan");
+      tk(q38cc_plan_fit(m, &base, 0, GiB, &p, &step) && p.ctx < 65536 && p.rows == 256 && !p.head,
+         "65536 positions into 1 GiB: the mirrors start lower, 256 rows, the head off"); }
     free(m->L); free(c->is_attn); free(m);
 }
 
@@ -636,9 +648,9 @@ int main(void) {
         /* a growth to 64 positions with room for the first layer's new mirrors only: the last
          * layer's old ones, which dev kept, go too */
         const size_t lay64 = 2 * (2 * 8 * 64 * 2) + 4 * 64 * 4 + 4 * (64 / 4 + 1) * 4;
-        int placed = q38cc_mirror(&rc, &rm) && rc.cap == 32 && fake_chain_dev_bytes == b0 + 3 * lay;
+        int placed = q38cc_mirror(&rc, &rm, rm.kv_cap) && rc.cap == 32 && fake_chain_dev_bytes == b0 + 3 * lay;
         rm.kv_cap = 64; fake_chain_dev_cap = b0 + 2 * lay + lay64;
-        int r4 = q38cc_mirror(&rc, &rm);
+        int r4 = q38cc_mirror(&rc, &rm, rm.kv_cap);
         none = 1;
         for (int i = 0; i < 4; i++) none = none && !kc[i] && !vc[i] && !ik[i] && !pk[i];
         tk(placed && r4 == 0 && rc.cap == 0 && none && fake_chain_dev_bytes == b0, "a refused growth leaves no mirror on the card");
@@ -815,6 +827,93 @@ int main(void) {
             q38cc_srv_stop(sv);
         }
         free(pool); free(x); free(out); free(want);
+    }
+
+    printf(" the int4-g64 sidecar's pool: its records' slots on the CPU's pairs and on the server\n");
+    {   /* six experts as the int4 pool holds them (the sidecar's record: gate, up and down's planar codes, then
+         * their scales, Q38CChain.i4_off's offsets); q38cc_pool_pairs_i4 against a dequantized f64 reference,
+         * the server's jobs (tg Q38CC_I4_TYPE) against q38cc_dm_serve's sum of those pairs, to the bit */
+        enum { H = 256, I = 128, NE = 6, K = 8, L = 3, R = 5 };
+        const size_t cg = (size_t)I * H / 2, cd = (size_t)H * I / 2, ng = (size_t)I * (H / 64), nd = (size_t)H * (I / 64);
+        const size_t off[5] = {cg, 2 * cg, 2 * cg + cd, 2 * cg + cd + ng * sizeof(float), 2 * cg + cd + 2 * ng * sizeof(float)};
+        const size_t st = Q38CC_PAD(off[4] + nd * sizeof(float));
+        uint8_t *pool = (uint8_t *)calloc(NE, st);
+        for (int e = 0; e < NE && pool; e++) {
+            uint8_t *r = pool + (size_t)e * st;
+            for (size_t k = 0; k < 2 * cg + cd; k++) r[k] = (uint8_t)(t_rnd() & 0xFF);
+            float *sc = (float *)(r + off[2]);
+            for (size_t k = 0; k < 2 * ng + nd; k++) sc[k] = (float)(t_rnd() % 1000 + 1) / 64000.f;
+        }
+        /* a planar row's weight k: block k / 64, byte k % 32 of its 32, low nibble below 32, high from 32, v + 8 */
+        #define T_I4W(row, k) ((double)((((row)[((k) / 64) * 32 + (k) % 32] >> (((k) % 64) < 32 ? 0 : 4)) & 15) - 8))
+        float *x = falloc(R * H), *gu = falloc(R * K * 2 * I), *hh = falloc(R * K * I), *dn = falloc(R * K * H);
+        for (int k = 0; k < R * H; k++) x[k] = (float)(t_rnd() % 2001) / 1000.f - 1.f;
+        const uint8_t *gp[NE]; const float *xp[NE];
+        for (int e = 0; e < NE; e++) { gp[e] = pool + (size_t)e * st; xp[e] = x + (size_t)(e % R) * H; }
+        int ok = pool && q38cc_pool_pairs_i4(off, gp, xp, NE, H, I, gu, hh, dn);
+        double worst = 0;
+        for (int e = 0; ok && e < NE; e++) {
+            const uint8_t *r = gp[e]; const float *sg = (const float *)(r + off[2]), *su = (const float *)(r + off[3]), *sd = (const float *)(r + off[4]);
+            double h[I], n2 = 0, d2 = 0;
+            for (int o = 0; o < I; o++) {
+                double a = 0, b = 0;
+                for (int k = 0; k < H; k++) {
+                    a += T_I4W(r + (size_t)o * (H / 2), k) * sg[(size_t)o * (H / 64) + k / 64] * xp[e][k];
+                    b += T_I4W(r + off[0] + (size_t)o * (H / 2), k) * su[(size_t)o * (H / 64) + k / 64] * xp[e][k];
+                }
+                h[o] = a / (1.0 + exp(-a)) * b;
+            }
+            for (int o = 0; o < H; o++) {
+                double y = 0;
+                for (int k = 0; k < I; k++) y += T_I4W(r + off[1] + (size_t)o * (I / 2), k) * sd[(size_t)o * (I / 64) + k / 64] * h[k];
+                const double got = dn[(size_t)e * H + o];
+                n2 += y * y; d2 += (got - y) * (got - y);
+            }
+            if (n2 > 0 && sqrt(d2 / n2) > worst) worst = sqrt(d2 / n2);
+        }
+        #undef T_I4W
+        printf("       the pairs against the dequantized reference: %.2e of the row's norm\n", worst);
+        tk(ok && worst < 1e-5, "the int4 pool's pairs: the records' gate, up and down at i4_off, within 1e-5 of f64");
+        struct SrvCtx sc = {pool, st, NE};
+        uint8_t res[L * NE];
+        for (int k = 0; k < L * NE; k++) res[k] = (uint8_t)(k % NE < 2 ? 1 : 2);
+        int ids[L][R * K]; float w[L][R * K];
+        float *out = falloc(R * H), *want = falloc(R * H);
+        for (int i = 0; i < L; i++) for (int a = 0; a < R * K; a++) {
+            ids[i][a] = a % 7 == 6 ? -1 : (int)(t_rnd() % NE); w[i][a] = (float)(t_rnd() % 1000) / 1000.f;
+        }
+        Q38CCSrv *sv = pool ? q38cc_srv_start(4, H, I, K, NE, t_srv_where, &sc) : NULL;
+        tk(sv && sv->started == 4, "the server: four threads up for the int4 pool");
+        if (sv) {
+            memcpy(sv->i4o, off, sizeof sv->i4o);
+            volatile unsigned dfl = 0, hfl = 0;
+            int same = 1; unsigned v = 0;
+            q38cc_srv_open(sv, &dfl, &hfl, x, out);
+            for (int rep = 0; rep < 2; rep++) for (int i = 0; i < L; i++) {
+                const int n = rep ? R : 1;   /* a decode step's row, a verify's five */
+                q38cc_srv_post(sv, i, n, ++v, Q38CC_I4_TYPE, Q38CC_I4_TYPE, ids[i], w[i], res + i * NE, 0);
+                const uint8_t *sp[R * K]; const float *sx[R * K]; int pa[R * K], np = 0;
+                for (int a = 0; a < n * K; a++) {
+                    const int e = ids[i][a];
+                    if (e < 0 || res[i * NE + e] < 2) continue;
+                    sp[np] = t_srv_where(&sc, i * NE + e); sx[np] = x + (size_t)(a / K) * H; pa[np++] = a;
+                }
+                memset(want, 0, (size_t)R * H * sizeof(float));
+                if (!np || q38cc_pool_pairs_i4(off, sp, sx, np, H, I, gu, hh, dn))
+                    for (int p = 0; p < np; p++) {
+                        float *ys = want + (size_t)(pa[p] / K) * H; const float *o = dn + (size_t)p * H, wv = w[i][pa[p]];
+                        for (int d = 0; d < H; d++) ys[d] += wv * o[d];
+                    }
+                else same = 0;
+                dfl = v;
+                for (long spin = 0; hfl < v && spin < 2000000000L; spin++) q38cc_relax();
+                if (hfl != v || memcmp(out, want, (size_t)n * H * sizeof(float))) same = 0;
+            }
+            tk(same, "each int4 job's rows: the CPU's pairs' bits, decode and verify rows");
+            tk(q38cc_srv_close(sv, 1, v) && sv->jobs == 2 * L, "the int4 forward closed, its jobs in the books");
+            q38cc_srv_stop(sv);
+        }
+        free(pool); free(x); free(gu); free(hh); free(dn); free(out); free(want);
     }
 
     printf(" a decode step's pooled experts: the CPU's or the bus's, measured (q38cc_pd_*)\n");

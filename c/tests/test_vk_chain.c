@@ -128,6 +128,16 @@ static void test_matmul(int fmt, int S, int I, int O, size_t xo, size_t yo) {
             W[(size_t)o * I + i] = (v - 8) * sc[o * ng + i / 64];
         }
         codes = q;
+    } else if (fmt == 7) {               /* MXFP4: E2M1 nibbles (bit 3 the sign, low = even column), an f32 scale per 32 */
+        static const float e2m1[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+        gs = 32; int ng = (I + 31) / 32;
+        uint8_t *q = calloc((size_t)O * ((I + 1) / 2), 1); sc = malloc((size_t)O * ng * sizeof *sc);
+        for (int o = 0; o < O; o++) for (int g = 0; g < ng; g++) sc[o * ng + g] = ldexpf(1.f, (int)(rnd() % 5) - 6);
+        for (int o = 0; o < O; o++) for (int i = 0; i < I; i++) {
+            int v = (int)(rnd() % 16); q[(size_t)o * ((I + 1) / 2) + i / 2] |= (uint8_t)(v << ((i & 1) * 4));
+            W[(size_t)o * I + i] = (v & 8 ? -e2m1[v & 7] : e2m1[v & 7]) * sc[o * ng + i / 32];
+        }
+        codes = q;
     } else if (fmt == 10) {
         float *w = fvec((size_t)O * I, 0.05f); memcpy(W, w, (size_t)O * I * sizeof(float)); codes = w;
     } else {                             /* 11 bf16 */
@@ -358,6 +368,49 @@ static void test_attn_hk(int S, int pos_base, int H, int KVH, int hd, int use_li
     }
     vkc_free(qb); vkc_free(kb); vkc_free(vb); vkc_free(ob); vkc_free(lb);
     free(q); free(kc); free(vc); free(sel); free(ref);
+}
+/* rows whose short lists reach over many positions (an AMD card's matrix units take them past 16 lists' lengths): every
+ * row n ascending positions of its own, against the exact sums. Returns the calls on the matrix units. */
+static unsigned long long test_attn_far(int S, int pos_base, int H, int KVH, int hd, int n) {
+    const int cap = pos_base + S, selrow = 1 + n, G = H / KVH;
+    const size_t kn = (size_t)KVH * cap * hd, qn = (size_t)S * H * hd;
+    float *q = fvec(qn, 1.f), *kc = fvec(kn, 1.f), *vc = fvec(kn, 1.f), *ref = malloc(qn * sizeof *ref);
+    int *sel = malloc((size_t)S * selrow * sizeof *sel);
+    const float scale = 1.f / sqrtf((float)hd);
+    double *sc = malloc((size_t)n * sizeof *sc);
+    for (int s = 0; s < S; s++) {
+        int *l = sel + (size_t)s * selrow; const int vis = pos_base + s + 1;
+        l[0] = n;
+        for (int j = 0; j < n; j++) {   /* one of each n-th of the positions, the last its own */
+            const int lo = (int)((long long)vis * j / n), hi = (int)((long long)vis * (j + 1) / n);
+            l[1 + j] = j == n - 1 ? vis - 1 : lo + (int)(rnd() % (unsigned)(hi - lo));
+        }
+        for (int h = 0; h < H; h++) {
+            const float *qr = q + ((size_t)s * H + h) * hd, *kb = kc + (size_t)(h / G) * cap * hd, *vb = vc + (size_t)(h / G) * cap * hd;
+            double mx = -1e300, sum = 0;
+            for (int j = 0; j < n; j++) {
+                double a = 0; for (int d = 0; d < hd; d++) a += (double)qr[d] * kb[(size_t)l[1 + j] * hd + d];
+                sc[j] = a * scale; if (sc[j] > mx) mx = sc[j];
+            }
+            for (int j = 0; j < n; j++) { sc[j] = exp(sc[j] - mx); sum += sc[j]; }
+            for (int d = 0; d < hd; d++) {
+                double a = 0; for (int j = 0; j < n; j++) a += sc[j] / sum * vb[(size_t)l[1 + j] * hd + d];
+                ref[((size_t)s * H + h) * hd + d] = (float)a;
+            }
+        }
+    }
+    VkcBuf *qb = up(q, qn), *kb = up(kc, kn), *vb = up(vc, kn), *ob = vkc_buf(qn * 4, VKC_DOWN), *lb = vkc_buf((size_t)S * selrow * 4, VKC_DEV);
+    vkc_begin(); vkc_write(lb, 0, sel, (size_t)S * selrow * 4); vkc_submit(1);
+    VkcAttn p = {S, H, KVH, hd, pos_base, cap, 0, H * hd, hd, 0, 0, 0, 0, 0, H * hd, 0, selrow, scale, 0, 0};
+    VkcStats a, b; vkc_stats(&a);
+    vkc_begin(); int ok = vkc_attn(qb, kb, vb, ob, qb, lb, &p); ok = vkc_submit(1) && ok;
+    vkc_stats(&b);
+    const unsigned long long fl = b.attn_flash_sel - a.attn_flash_sel;
+    const double e = relerr(vkc_ptr(ob), ref, qn, 1e-3);
+    CHECK(ok && e < (fl ? 2e-3 : 2e-5), "attn far S %d pos %d H %d/%d hd %d, lists of %d, %llu on the matrix units: err %.2e", S, pos_base, H, KVH, hd, n, fl, e);
+    vkc_free(qb); vkc_free(kb); vkc_free(vb); vkc_free(ob); vkc_free(lb);
+    free(q); free(kc); free(vc); free(ref); free(sel); free(sc);
+    return fl;
 }
 static void test_attn(int S, int pos_base, int hd, int use_list) { test_attn_hk(S, pos_base, 4, 2, hd, use_list); }
 
@@ -762,7 +815,8 @@ static void test_ew(void) {
         {VKC_EW_ADD, 0, R * D, "add"}, {VKC_EW_COMBINE, 1 | 2 | 4, R * D, "combine"}, {VKC_EW_COMBINE, 2 | 8, R * D, "combine-noresid"},
         {VKC_EW_COMBINE, 1, R * D, "combine-routed"}, {VKC_EW_SWIGLU, 0, R * D, "swiglu"}, {VKC_EW_HC_LOW, 0, R * D, "hc-low"},
         {VKC_EW_HC_MIX, 0, R * D, "hc-mix"}, {VKC_EW_HC_INJ, 0, R * C, "hc-inj"}, {VKC_EW_HC_APPLY, 0, R * W, "hc-apply"},
-        {VKC_EW_SCALE, 0, R * D, "scale"}, {VKC_EW_HEADGATE, 0, R * D, "headgate"}, {VKC_EW_LOOPGATE, 0, R * D, "loopgate"}};
+        {VKC_EW_SCALE, 0, R * D, "scale"}, {VKC_EW_HEADGATE, 0, R * D, "headgate"}, {VKC_EW_LOOPGATE, 0, R * D, "loopgate"},
+        {VKC_EW_RELU2, 0, R * D, "relu2"}, {VKC_EW_RESGATE, 0, R * D, "resgate"}};
     for (size_t k = 0; k < sizeof ops / sizeof *ops; k++) {
         int n = ops[k].n, op = ops[k].op, f = ops[k].flags;
         for (int i = 0; i < n; i++) {
@@ -783,11 +837,14 @@ static void test_ew(void) {
             /* Inkling-2-Mini's gate, the message from a here: tanh as the shader writes it */
             case VKC_EW_LOOPGATE: { float tf = 1.f - 2.f / (expf(2.f * a[i]) + 1.f), tg = 1.f - 2.f / (expf(2.f * b[i]) + 1.f);
                 ref[i] = (1.f - tf) * c[i] + tg * a[i]; break; }
+            case VKC_EW_RELU2: ref[i] = a[i] > 0.f ? a[i] * a[i] : 0.f; break;
+            /* the residual gate (Muse Spark, Ergo), alpha and beta a column each: both c's here */
+            case VKC_EW_RESGATE: ref[i] = c[d] * a[i] + c[d] * b[i]; break;
             }
         }
         if (op == VKC_EW_HC_APPLY) { vkc_begin(); vkc_write(yb, 0, c, nw * 4); vkc_submit(1); }
         VkcEw p = {op, n, D, C, f, 1, 0, 0, 0, 0, 0, (float)C};
-        vkc_begin(); int ok = vkc_ew(yb, ab, bb, cb, op == VKC_EW_LOOPGATE ? ab : eb, &p); vkc_submit(1);
+        vkc_begin(); int ok = vkc_ew(yb, ab, bb, cb, op == VKC_EW_LOOPGATE ? ab : op == VKC_EW_RESGATE ? cb : eb, &p); vkc_submit(1);
         float *y = down(yb, 0, n);
         double err = relerr(y, ref, n, 1e-3);
         CHECK(ok && err < 1e-6, "ew %s: err %.2e", ops[k].name, err);
@@ -3798,6 +3855,30 @@ static void test_matmul_bd(int t, int S, int I, int O) {
     coli_vk_tensor_free(tt); vkc_free(xb); vkc_free(yb);
     free(w); free(W); free(x); free(y); free(ref);
 }
+/* vkc_matmul_rows: a list's outputs are the whole matrix's at S = 1, bit for bit, in the list's order */
+static void test_matmul_rows(int t, int I, int O, int n) {
+    const int bl = GQ_TYPES[t].blck, by = GQ_TYPES[t].bytes;
+    const size_t rb = (size_t)gq_row_bytes(t, I);
+    uint8_t *w = malloc(rb * O);
+    for (size_t i = 0; i < rb * O; i++) w[i] = (uint8_t)rnd();
+    for (int o = 0; o < O; o++) for (int b = 0; b < I / bl; b++) bd_fix(t, w + (size_t)o * rb + (size_t)b * by);
+    float *x = fvec((size_t)I, 1.f);
+    ColiVkTensor *tt = NULL;
+    if (!coli_vk_tensor_ensure(&tt, w, NULL, 100 + t, I, O, 0)) { CHECK(0, "matmul_rows %s: upload", gq_type_name(t)); free(w); free(x); return; }
+    VkcBuf *xb = up(x, (size_t)I), *yb = vkc_buf((size_t)O * 4, VKC_DEV), *lb = vkc_buf((size_t)n * 4, VKC_DEV), *ids = vkc_buf((size_t)n * 4, VKC_UP);
+    int *id = vkc_ptr(ids);
+    for (int j = 0; j < n; j++) id[j] = (int)(rnd() % (unsigned)O);
+    id[0] = O - 1; id[n - 1] = 0;
+    vkc_moe_set_idot(0);
+    vkc_begin(); const int ok = vkc_matmul(tt, xb, 0, yb, 0, 1) && vkc_matmul_rows(tt, xb, 0, ids, lb, 0, n); vkc_submit(1);
+    vkc_moe_set_idot(-1);
+    float *y = down(yb, 0, (size_t)O), *l = down(lb, 0, (size_t)n);
+    int diff = 0;
+    for (int j = 0; j < n; j++) diff += memcmp(&l[j], &y[id[j]], 4) != 0;
+    CHECK(ok && vkc_matmul_rows_ok(tt) && !bad(l, (size_t)n) && diff == 0, "matmul_rows %s %d of [%d x %d]: %d differ", gq_type_name(t), n, O, I, diff);
+    coli_vk_tensor_free(tt); vkc_free(xb); vkc_free(yb); vkc_free(lb); vkc_free(ids);
+    free(w); free(x); free(y); free(l);
+}
 /* DeepSeek V4.1's wo_a as deepseek_v41_chain.h runs a GGUF's (v41c_wo_a): og groups of ol
  * rows, each group's rows a matrix of its own in the file's blocks. One row multiplies its
  * groups' slices in place; more rows go to group-major order (vkc_copy_regions), a GEMM a
@@ -3885,15 +3966,21 @@ static void test_bd(void) {
         test_matmul_bd(t, 1, 16640, 9);     /* x past the staging (16 KiB floats at most): read from the buffer */
         test_matmul_bd(t, 70, 1280, 33);    /* a prompt's rows: the tiled GEMM, partial tiles both ways */
         test_matmul_bd(t, 130, 2560, 160);
+        test_matmul_bd(t, 131, 8192, 4); test_matmul_bd(t, 7, 8192, 8);   /* few rows of weights: an AMD card's GEMV, with rows of x left over */
         {   /* on the matrix units, the 128 tile from 128 rows for the types with no IQ grid */
             int wide = t != GQ_IQ2_XXS && t != GQ_IQ2_XS && t != GQ_IQ3_XXS && t != GQ_IQ3_S && t != GQ_IQ2_S;
             g_bd_wide = 0; test_matmul_bd(t, 127, 1280, 200);
-            g_bd_wide = wide; test_matmul_bd(t, 128, 1280, 128); test_matmul_bd(t, 300, 2560, 200);
+            g_bd_wide = wide; test_matmul_bd(t, 640, 1280, 512);
+            VkcStats vs; vkc_stats(&vs);
+            g_bd_wide = wide && !vs.amd; test_matmul_bd(t, 128, 1280, 128); test_matmul_bd(t, 300, 2560, 200);   /* up to 16 tiles: 64 wide on an AMD card */
             g_bd_wide = -1;
         }
         if ((int)k < nstep) { test_matmul_bd_i8(t, 1, 2560, 130); test_matmul_bd_i8(t, 3, 1280, 33); test_matmul_bd_i8(t, 4, 256, 70); }
     }
     printf("matmul_bd: %zu block types\n", sizeof types / sizeof *types);
+    const int lt[] = {GQ_Q8_0, GQ_Q2_K, GQ_Q3_K, GQ_Q4_K, GQ_Q5_K, GQ_Q6_K};
+    for (size_t k = 0; k < sizeof lt / sizeof *lt; k++) { test_matmul_rows(lt[k], 2048, 5000, 777); test_matmul_rows(lt[k], 256, 70, 3);
+        test_matmul_rows(lt[k], 2048, 40000, 32000); }   /* past 256 workgroups: each takes several blocks of rows */
     /* DeepSeek V4.1's wo_a (Q6_K in unsloth's GGUFs): its groups' shape, one row and a chunk's */
     test_matmul_bd(GQ_Q6_K, 1, 4096, 1024); test_matmul_bd(GQ_Q6_K, 40, 4096, 1024);
     test_woa_groups(GQ_Q6_K, 1, 8, 1024, 4096); test_woa_groups(GQ_Q6_K, 24, 8, 1024, 4096);
@@ -4735,6 +4822,9 @@ int main(int argc, char **argv) {
         test_attn_win(40, 0, 32, 4, 128, 128, 16, 0, 1, 0); test_attn_win(90, 900, 32, 4, 128, 128, 129, 230, 1, 0);
         test_attn_win(70, 300, 16, 2, 256, 256, 100, 0, 1, 0); test_attn_win(33, 0, 8, 8, 64, 64, 20, 0, 1, 0);
         test_attn_win(200, 0, 32, 4, 128, 128, 513, 0, 1, 0); test_attn_win(48, 260, 32, 4, 128, 128, 0, 0, 1, 0);
+        const unsigned long long far = test_attn_far(40, 5000, 16, 2, 256, 64) + test_attn_far(130, 7000, 8, 2, 64, 64) +
+                                       test_attn_far(40, 900, 16, 2, 256, 64);
+        printf("  lists over 79, 111 and 15 times their length: %llu of 3 calls on the matrix units\n", far);
         VkcStats s1; vkc_stats(&s1);
         printf("  attention on the matrix units: %llu calls\n", s1.attn_flash - s0.attn_flash);
         /* a kv head's query heads in several workgroups (fa_group): Qwen3.8-27B's 24 over 4 (three pairs
