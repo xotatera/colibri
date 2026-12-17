@@ -3970,7 +3970,9 @@ static void test_bd(void) {
         {   /* on the matrix units, the 128 tile from 128 rows for the types with no IQ grid */
             int wide = t != GQ_IQ2_XXS && t != GQ_IQ2_XS && t != GQ_IQ3_XXS && t != GQ_IQ3_S && t != GQ_IQ2_S;
             g_bd_wide = 0; test_matmul_bd(t, 127, 1280, 200);
-            g_bd_wide = wide; test_matmul_bd(t, 128, 1280, 128); test_matmul_bd(t, 300, 2560, 200);
+            g_bd_wide = wide; test_matmul_bd(t, 640, 1280, 512);
+            VkcStats vs; vkc_stats(&vs);
+            g_bd_wide = wide && !vs.amd; test_matmul_bd(t, 128, 1280, 128); test_matmul_bd(t, 300, 2560, 200);   /* up to 16 tiles: 64 wide on an AMD card */
             g_bd_wide = -1;
         }
         if ((int)k < nstep) { test_matmul_bd_i8(t, 1, 2560, 130); test_matmul_bd_i8(t, 3, 1280, 33); test_matmul_bd_i8(t, 4, 256, 70); }

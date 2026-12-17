@@ -1885,8 +1885,11 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
     if (gp) {
         struct VkcPC pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs};
         KC.kind = PK_GEMM;
-        /* 128 x 128 where the rows fill it, on the matrix units */
-        VkPipeline wp = S >= 128 && gp == KC.bdgc[ti->fmt - 100] ? bdgw_pipe(ti->fmt - 100) : VK_NULL_HANDLE;
+        /* 128 x 128 where the rows fill it, on the matrix units. Not on an AMD card for up to 16 such tiles: they left
+         * most of it idle, and 64 x 64 makes four workgroups of each (an RX 9070 XT, prompt chunks: 256 x 8192
+         * 595 -> 265 us, 32 x 2048 155 -> 57) */
+        const int few = KC.amd && (int64_t)ti->O * (S / 128) <= 16 * 128;
+        VkPipeline wp = S >= 128 && !few && gp == KC.bdgc[ti->fmt - 100] ? bdgw_pipe(ti->fmt - 100) : VK_NULL_HANDLE;
         if (wp) {
             int ok = record(wp, bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + 127) / 128), (uint32_t)((S + 127) / 128), 1);
             KC.st.matmuls += ok; KC.st.gemms += ok; KC.st.tile_gemms += ok; KC.st.tile_wide += ok;
@@ -4165,7 +4168,7 @@ int vkc_enc_rel(VkcBuf *x, VkcBuf *pt, VkcBuf *y, const VkcEncRel *p) {
     return record(pipe, bd, 4, &c, sizeof c, (uint32_t)((p->nr + 63) / 64), (uint32_t)((p->S + 15) / 16), (uint32_t)p->H);
 }
 
-void vkc_stats(VkcStats *st) { *st = KC.st; }
+void vkc_stats(VkcStats *st) { *st = KC.st; st->amd = KC.amd; }
 
 /* ---- big prefill chunks ------------------------------------------------------------
  * The rows of a prompt chunk (vk_chain.h, vkc_chunk_rows). The free device memory is
